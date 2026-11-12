@@ -1,0 +1,507 @@
+#include "taroo/analysis/mba.hpp"
+
+#include <llvm/IR/Function.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Module.h>
+#include <llvm/Transforms/Utils/Local.h>
+
+#if TAROO_HAS_BITWRIGHT
+#include <bitwright.hpp>
+#endif
+
+#include <cstdio>
+#include <algorithm>
+#include <cstdlib>
+#include <set>
+#include <unordered_map>
+#include <vector>
+
+namespace taroo::analysis {
+
+#if TAROO_HAS_BITWRIGHT
+
+namespace {
+
+namespace bw = bitwright;
+
+// Lowers LLVM integer values to bit-vector expressions over opaque leaves,
+// remembering the LLVM value each leaf stands for so a simplified expression
+// can be materialized back.
+class Lowering {
+public:
+    Lowering(bw::Context &cx, unsigned max_bits, bool comparisons = false)
+        : cx_(cx), max_bits_(max_bits), comparisons_(comparisons) {}
+
+    // The expression of `value`, or a leaf symbol for anything unsupported.
+    // Returns a null Expr only when the value is not an integer in range.
+    bw::Expr lower(llvm::Value *value) {
+        auto *type = llvm::dyn_cast<llvm::IntegerType>(value->getType());
+        if (type == nullptr || type->getBitWidth() < 1 || type->getBitWidth() > max_bits_)
+            return bw::Expr{};
+        auto width = static_cast<std::uint16_t>(type->getBitWidth());
+        if (auto it = memo_.find(value); it != memo_.end()) return it->second;
+        bw::Expr result = build(value, width);
+        memo_.emplace(value, result);
+        return result;
+    }
+
+    llvm::Value *leaf(std::uint64_t key) const { return leaves_[key]; }
+
+private:
+    bw::Expr symbol(llvm::Value *value, std::uint16_t width) {
+        std::uint64_t key = leaves_.size();
+        leaves_.push_back(value);
+        return cx_.symbol(key, width);
+    }
+
+    // A binary operator bitwright represents, else nullopt.
+    static std::optional<bw::BinOp> binop(llvm::Instruction::BinaryOps op) {
+        switch (op) {
+        case llvm::Instruction::Add: return bw::BinOp::Add;
+        case llvm::Instruction::Sub: return bw::BinOp::Sub;
+        case llvm::Instruction::Mul: return bw::BinOp::Mul;
+        case llvm::Instruction::And: return bw::BinOp::And;
+        case llvm::Instruction::Or: return bw::BinOp::Or;
+        case llvm::Instruction::Xor: return bw::BinOp::Xor;
+        case llvm::Instruction::Shl: return bw::BinOp::Shl;
+        case llvm::Instruction::LShr: return bw::BinOp::LShr;
+        case llvm::Instruction::AShr: return bw::BinOp::AShr;
+        default: return std::nullopt;
+        }
+    }
+
+    bw::Expr build(llvm::Value *value, std::uint16_t width) {
+        if (auto *c = llvm::dyn_cast<llvm::ConstantInt>(value)) {
+            const auto &bits = c->getValue();
+            return cx_.constant(bw::Value::from_limbs(width,
+                {bits.getRawData(), bits.getRawData() + bits.getNumWords()}));
+        }
+        auto *inst = llvm::dyn_cast<llvm::Instruction>(value);
+        if (inst == nullptr) return symbol(value, width);
+
+        if (auto *bin = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
+            if (auto op = binop(bin->getOpcode())) {
+                bw::Expr a = lower(bin->getOperand(0)), b = lower(bin->getOperand(1));
+                if (a && b) return a.bin(*op, b);
+            }
+            return symbol(value, width);
+        }
+        if (auto *cast = llvm::dyn_cast<llvm::CastInst>(inst)) {
+            bw::Expr in = lower(cast->getOperand(0));
+            if (in) switch (cast->getOpcode()) {
+                case llvm::Instruction::ZExt: return in.zext(width);
+                case llvm::Instruction::SExt: return in.sext(width);
+                case llvm::Instruction::Trunc: return in.trunc(width);
+                default: break;
+                }
+            return symbol(value, width);
+        }
+        if (auto *sel = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+            bw::Expr c = lower(sel->getCondition()), t = lower(sel->getTrueValue()),
+                     f = lower(sel->getFalseValue());
+            if (c && t && f && c.width() == 1) return c.select(t, f);
+            return symbol(value, width);
+        }
+        if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(inst); cmp && comparisons_) {
+            auto a = lower(cmp->getOperand(0)), b = lower(cmp->getOperand(1));
+            if (a && b) switch (cmp->getPredicate()) {
+            case llvm::CmpInst::ICMP_EQ: return a.eq(b);
+            case llvm::CmpInst::ICMP_NE: return a.ne(b);
+            case llvm::CmpInst::ICMP_ULT: return a.ult(b);
+            case llvm::CmpInst::ICMP_ULE: return a.ule(b);
+            case llvm::CmpInst::ICMP_UGT: return a.ugt(b);
+            case llvm::CmpInst::ICMP_UGE: return a.uge(b);
+            case llvm::CmpInst::ICMP_SLT: return a.slt(b);
+            case llvm::CmpInst::ICMP_SLE: return a.sle(b);
+            case llvm::CmpInst::ICMP_SGT: return a.sgt(b);
+            case llvm::CmpInst::ICMP_SGE: return a.sge(b);
+            default: break;
+            }
+        }
+        if (auto *intr = llvm::dyn_cast<llvm::IntrinsicInst>(inst)) {
+            switch (intr->getIntrinsicID()) {
+            case llvm::Intrinsic::umin: case llvm::Intrinsic::umax:
+            case llvm::Intrinsic::smin: case llvm::Intrinsic::smax: {
+                auto a = lower(intr->getArgOperand(0)), b = lower(intr->getArgOperand(1));
+                if (!a || !b) break;
+                switch (intr->getIntrinsicID()) {
+                case llvm::Intrinsic::umin: return a.ult(b).select(a, b);
+                case llvm::Intrinsic::umax: return a.ugt(b).select(a, b);
+                case llvm::Intrinsic::smin: return a.slt(b).select(a, b);
+                default: return a.sgt(b).select(a, b);
+                }
+            }
+            case llvm::Intrinsic::fshl: case llvm::Intrinsic::fshr: {
+                // Only equal source operands are rotations. A general funnel
+                // shift must not be modeled as rotating its first operand.
+                if (intr->getArgOperand(0) != intr->getArgOperand(1)) break;
+                auto a = lower(intr->getArgOperand(0)), n = lower(intr->getArgOperand(2));
+                if (a && n) return a.bin(intr->getIntrinsicID() == llvm::Intrinsic::fshl
+                    ? bw::BinOp::RotL : bw::BinOp::RotR, n);
+                break;
+            }
+            default: break;
+            }
+        }
+        return symbol(value, width);
+    }
+
+    bw::Context &cx_;
+    unsigned max_bits_;
+    bool comparisons_;
+    std::unordered_map<llvm::Value *, bw::Expr> memo_;
+    std::vector<llvm::Value *> leaves_;
+};
+
+// Rebuilds a bit-vector expression as LLVM instructions before `at`, mapping
+// leaves back to their values. Returns nullptr for a node it cannot emit.
+class Materializer {
+public:
+    Materializer(llvm::IRBuilder<> &b, const Lowering &lowering) : b_(b), lowering_(lowering) {}
+
+    llvm::Value *emit(const bw::Expr &e) {
+        if (auto found = emitted_.find(e.raw()); found != emitted_.end()) return found->second;
+        auto *value = emit_node(e);
+        emitted_.emplace(e.raw(), value);
+        return value;
+    }
+
+private:
+    // A bitvector is a DAG, not a tree. Crypto rounds and shared arithmetic
+    // must not duplicate their entire dependency history on every use.
+    llvm::Value *emit_node(const bw::Expr &e) {
+        llvm::Type *type = b_.getIntNTy(e.width());
+        switch (e.kind()) {
+        case bw::Kind::Const: {
+            std::optional<bw::Value> v = e.value();
+            if (!v) return nullptr;
+            llvm::APInt bits(e.width(), 0);
+            for (unsigned i = 0; i * 64 < e.width(); ++i)
+                bits.insertBits(v->limb(i), i * 64, std::min<unsigned>(64, e.width() - i * 64));
+            return llvm::ConstantInt::get(b_.getContext(), bits);
+        }
+        case bw::Kind::Symbol: {
+            std::optional<std::string> name = e.name();
+            if (!name) return nullptr;
+            // A u64-keyed symbol prints as "#<key>": read the digits.
+            std::size_t digits = name->find_first_of("0123456789");
+            if (digits == std::string::npos) return nullptr;
+            char *end = nullptr;
+            std::uint64_t key = std::strtoull(name->c_str() + digits, &end, 10);
+            if (end == name->c_str() + digits) return nullptr;
+            return lowering_.leaf(key);
+        }
+        case bw::Kind::Binary: {
+            std::vector<bw::Expr> kids = e.children();
+            llvm::Value *a = emit(kids[0]), *bb = emit(kids[1]);
+            if (a == nullptr || bb == nullptr) return nullptr;
+            return binop(static_cast<bw::BinOp>(e.node().op), a, bb);
+        }
+        case bw::Kind::Unary: {
+            llvm::Value *a = emit(e.children()[0]);
+            if (a == nullptr) return nullptr;
+            switch (static_cast<bw::UnOp>(e.node().op)) {
+            case bw::UnOp::Not: return b_.CreateNot(a);
+            case bw::UnOp::Neg: return b_.CreateNeg(a);
+            default: return nullptr; // popcnt/clz/ctz/bswap: leave to LLVM intrinsics
+            }
+        }
+        case bw::Kind::Zext: return b_.CreateZExt(emit_or_null(e.children()[0]), type);
+        case bw::Kind::Sext: return b_.CreateSExt(emit_or_null(e.children()[0]), type);
+        case bw::Kind::Extract: {
+            // bits [lo, lo+width) of the child.
+            llvm::Value *a = emit(e.children()[0]);
+            if (a == nullptr) return nullptr;
+            if (e.node().lo != 0) a = b_.CreateLShr(a, e.node().lo);
+            return b_.CreateTrunc(a, type);
+        }
+        case bw::Kind::Select: {
+            std::vector<bw::Expr> kids = e.children();
+            llvm::Value *c = emit(kids[0]), *t = emit(kids[1]), *f = emit(kids[2]);
+            if (c == nullptr || t == nullptr || f == nullptr) return nullptr;
+            return b_.CreateSelect(c, t, f);
+        }
+        case bw::Kind::Compare: {
+            std::vector<bw::Expr> kids = e.children();
+            llvm::Value *a = emit(kids[0]), *bb = emit(kids[1]);
+            if (a == nullptr || bb == nullptr) return nullptr;
+            return compare(static_cast<bw::CmpOp>(e.node().op), a, bb);
+        }
+        default: return nullptr; // Concat, Ext, Fp: not emitted
+        }
+    }
+
+private:
+    llvm::Value *emit_or_null(const bw::Expr &e) { return emit(e); }
+
+    llvm::Value *binop(bw::BinOp op, llvm::Value *a, llvm::Value *b) {
+        switch (op) {
+        case bw::BinOp::Add: return b_.CreateAdd(a, b);
+        case bw::BinOp::Sub: return b_.CreateSub(a, b);
+        case bw::BinOp::Mul: return b_.CreateMul(a, b);
+        case bw::BinOp::And: return b_.CreateAnd(a, b);
+        case bw::BinOp::Or: return b_.CreateOr(a, b);
+        case bw::BinOp::Xor: return b_.CreateXor(a, b);
+        case bw::BinOp::Shl: return b_.CreateShl(a, b);
+        case bw::BinOp::LShr: return b_.CreateLShr(a, b);
+        case bw::BinOp::AShr: return b_.CreateAShr(a, b);
+        case bw::BinOp::UDiv: return b_.CreateUDiv(a, b);
+        case bw::BinOp::URem: return b_.CreateURem(a, b);
+        case bw::BinOp::SDiv: return b_.CreateSDiv(a, b);
+        case bw::BinOp::SRem: return b_.CreateSRem(a, b);
+        case bw::BinOp::RotL: return b_.CreateIntrinsic(llvm::Intrinsic::fshl, {a->getType()}, {a, a, b});
+        case bw::BinOp::RotR: return b_.CreateIntrinsic(llvm::Intrinsic::fshr, {a->getType()}, {a, a, b});
+        default: return nullptr; // mulhi, pdep/pext: leave alone
+        }
+    }
+
+    llvm::Value *compare(bw::CmpOp op, llvm::Value *a, llvm::Value *b) {
+        switch (op) {
+        case bw::CmpOp::Eq: return b_.CreateICmpEQ(a, b);
+        case bw::CmpOp::Ne: return b_.CreateICmpNE(a, b);
+        case bw::CmpOp::Ult: return b_.CreateICmpULT(a, b);
+        case bw::CmpOp::Ule: return b_.CreateICmpULE(a, b);
+        case bw::CmpOp::Ugt: return b_.CreateICmpUGT(a, b);
+        case bw::CmpOp::Uge: return b_.CreateICmpUGE(a, b);
+        case bw::CmpOp::Slt: return b_.CreateICmpSLT(a, b);
+        case bw::CmpOp::Sle: return b_.CreateICmpSLE(a, b);
+        case bw::CmpOp::Sgt: return b_.CreateICmpSGT(a, b);
+        case bw::CmpOp::Sge: return b_.CreateICmpSGE(a, b);
+        default: return nullptr;
+        }
+    }
+
+    llvm::IRBuilder<> &b_;
+    const Lowering &lowering_;
+    std::unordered_map<std::uint64_t, llvm::Value *> emitted_;
+};
+
+// Whether the whole expression can be emitted back to LLVM (only the node
+// kinds Materializer::emit handles, and no unrepresentable operators).
+bool emittable(const bw::Expr &e, std::set<std::uint64_t> &seen) {
+    if (!seen.insert(e.raw()).second) return true;
+    switch (e.kind()) {
+    case bw::Kind::Const:
+    case bw::Kind::Symbol: break;
+    case bw::Kind::Binary:
+        switch (static_cast<bw::BinOp>(e.node().op)) {
+        case bw::BinOp::UMulHi:
+        case bw::BinOp::SMulHi:
+        case bw::BinOp::Pdep:
+        case bw::BinOp::Pext: return false;
+        default: break;
+        }
+        break;
+    case bw::Kind::Unary:
+        switch (static_cast<bw::UnOp>(e.node().op)) {
+        case bw::UnOp::Not:
+        case bw::UnOp::Neg: break;
+        default: return false;
+        }
+        break;
+    case bw::Kind::Zext:
+    case bw::Kind::Sext:
+    case bw::Kind::Extract:
+    case bw::Kind::Select:
+    case bw::Kind::Compare: break;
+    default: return false;
+    }
+    for (const bw::Expr &child : e.children())
+        if (!emittable(child, seen)) return false;
+    return true;
+}
+
+bool emittable(const bw::Expr &e) {
+    std::set<std::uint64_t> seen;
+    return emittable(e, seen);
+}
+
+} // namespace
+
+Result<std::size_t> simplify_mba(llvm::Function &function, const MbaOptions &options) {
+    if (function.isDeclaration()) return std::size_t{0};
+    std::size_t rewritten = 0;
+    try {
+        bw::Engine engine = bw::Engine::deobfuscate();
+        // One arena per function bounds memory; a huge function that trips
+        // the node cap is skipped, not fatal.
+        bw::Context cx(1u << 20);
+        Lowering lowering(cx, options.max_bits);
+
+        // Candidate roots: integer instructions we can lower to a real
+        // operator (not a bare leaf), widest first so a rewrite subsumes the
+        // MBA instructions feeding it.
+        std::vector<std::pair<llvm::Instruction *, bw::Expr>> roots;
+        for (llvm::Instruction &inst : llvm::instructions(function)) {
+            auto *type = llvm::dyn_cast<llvm::IntegerType>(inst.getType());
+            if (type == nullptr || type->getBitWidth() < 2 || type->getBitWidth() > options.max_bits) continue;
+            if (!llvm::isa<llvm::BinaryOperator>(inst) && !llvm::isa<llvm::SelectInst>(inst) &&
+                !llvm::isa<llvm::IntrinsicInst>(inst)) continue;
+            bw::Expr e = lowering.lower(&inst);
+            if (e && e.kind() != bw::Kind::Symbol) roots.emplace_back(&inst, e);
+        }
+
+        for (auto &[inst, e] : roots) {
+            if (inst->use_empty()) continue;
+            bw::Expr simplified = engine.simplify(e);
+            if (simplified.dag_size() + options.min_savings > e.dag_size()) continue;
+            if (!emittable(simplified)) continue;
+            llvm::IRBuilder<> b(inst);
+            llvm::Value *value = Materializer(b, lowering).emit(simplified);
+            if (value == nullptr || value == inst) continue;
+            inst->replaceAllUsesWith(value);
+            ++rewritten;
+        }
+        if (rewritten != 0 && std::getenv("TAROO_DEBUG_MBA"))
+            std::fprintf(stderr, "mba: %s: %zu of %zu roots rewritten\n", function.getName().str().c_str(), rewritten,
+                         roots.size());
+    } catch (const bitwright::Error &) {
+        // A node-cap overflow or panic on some value: keep the rewrites
+        // already applied (each is sound on its own) and stop.
+    }
+
+    // Drop the instructions the rewrites made dead.
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (llvm::Instruction &inst : llvm::make_early_inc_range(llvm::instructions(function)))
+            if (llvm::isInstructionTriviallyDead(&inst)) {
+                inst.eraseFromParent();
+                changed = true;
+            }
+    }
+    return rewritten;
+}
+
+Result<std::size_t> simplify_mba(llvm::Module &module, const MbaOptions &options) {
+    std::size_t total = 0;
+    for (llvm::Function &function : module) {
+        auto count = simplify_mba(function, options);
+        if (!count) return count;
+        total += *count;
+    }
+    if (std::getenv("TAROO_DEBUG_MBA")) std::fprintf(stderr, "mba: %zu values rewritten\n", total);
+    return total;
+}
+
+Result<std::vector<PredicateProof>> simplify_predicates(llvm::Module &module) {
+    std::vector<PredicateProof> proofs;
+    try {
+        for (auto &function : module) {
+            if (function.isDeclaration()) continue;
+            bw::Context cx(1u << 18);
+            Lowering lowering(cx, 64, true);
+            std::vector<llvm::ICmpInst *> roots;
+            for (auto &inst : llvm::instructions(function))
+                if (auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(&inst)) roots.push_back(cmp);
+            for (auto *root : roots) {
+                if (root->use_empty()) continue;
+                auto expression = lowering.lower(root);
+                if (!expression || expression.dag_size() < 5 || expression.dag_size() > 32) continue;
+                std::set<std::uint64_t> seen, symbols, constants{0, 1};
+                std::vector<bw::Expr> pending{expression}, variables;
+                while (!pending.empty()) {
+                    auto node = pending.back(); pending.pop_back();
+                    if (!seen.insert(node.raw()).second) continue;
+                    if (node.kind() == bw::Kind::Symbol) {
+                        symbols.insert(node.raw()); variables.push_back(node);
+                    } else if (node.kind() == bw::Kind::Extract && node.children()[0].kind() == bw::Kind::Symbol)
+                        variables.push_back(node);
+                    else if (node.kind() == bw::Kind::Const && node.width() <= 64) {
+                        std::uint64_t value = node.value()->limb(0);
+                        std::uint64_t mask = node.width() == 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << node.width()) - 1;
+                        // Boundaries may be negated or biased by the sign bit.
+                        // Pattern matching proposes constants; only proof can
+                        // authorize replacement of the original predicate.
+                        for (auto candidate : {value, (std::uint64_t{0} - value) & mask,
+                             value & (mask >> 1), (std::uint64_t{0} - value) & (mask >> 1)})
+                            for (auto neighbor : {candidate, (candidate + 1) & mask, (candidate - 1) & mask})
+                                if (neighbor <= 65536) constants.insert(neighbor);
+                    }
+                    for (auto child : node.children()) pending.push_back(child);
+                }
+                if (symbols.size() != 1 || variables.size() > 3) continue;
+                std::sort(variables.begin(), variables.end(), [](auto a, auto b) { return a.width() < b.width(); });
+                std::vector<bw::Expr> anchors;
+                for (auto variable : variables) {
+                    anchors.push_back(variable);
+                    // Loop exits frequently compare the incremented counter;
+                    // keep wrapping arithmetic inside the proved candidate.
+                    auto one = cx.constant(variable.width(), 1);
+                    anchors.push_back(variable.bin(bw::BinOp::Add, one));
+                    anchors.push_back(variable.bin(bw::BinOp::Sub, one));
+                }
+                // Refute most candidates by evaluation before any proof: the
+                // original predicate's value at fixed test points of its one
+                // symbol. A proof is still required for every replacement.
+                bw::Expr symbol;
+                for (auto variable : variables) if (variable.kind() == bw::Kind::Symbol) symbol = variable;
+                std::vector<bw::Value> points;
+                std::vector<std::uint64_t> expected;
+                if (symbol) {
+                    const unsigned width = symbol.width();
+                    const std::uint64_t mask = width >= 64 ? ~std::uint64_t{0} : (std::uint64_t{1} << width) - 1;
+                    std::set<std::uint64_t> tests;
+                    for (auto c : constants)
+                        for (auto d : {c, c + 1, c - 1, c + 2, c - 2, ~c, mask - c}) tests.insert(d & mask);
+                    for (std::uint64_t x = 0x9e3779b97f4a7c15ull, i = 0; i < 24; ++i, x = x * 6364136223846793005ull + 1442695040888963407ull)
+                        tests.insert((x >> (i % 7)) & mask);
+                    tests.insert(mask); tests.insert(mask >> 1); tests.insert((mask >> 1) + 1);
+                    for (auto t : tests) {
+                        if (width > 64) break;
+                        bw::Value value(static_cast<std::uint16_t>(width), t);
+                        auto result = cx.eval(expression, {{symbol, value}});
+                        points.push_back(value);
+                        expected.push_back(result.limb(0));
+                    }
+                }
+                auto refuted = [&](bw::Expr candidate) {
+                    for (std::size_t i = 0; i < points.size(); ++i)
+                        if (cx.eval(candidate, {{symbol, points[i]}}).limb(0) != expected[i]) return true;
+                    return false;
+                };
+                unsigned attempts = 0;
+                bool replaced = false;
+                for (auto variable : anchors) {
+                    for (auto constant : constants) {
+                        if (variable.width() < 64 && constant >= (1ull << variable.width())) continue;
+                        for (auto op : {bw::CmpOp::Eq, bw::CmpOp::Ne, bw::CmpOp::Ult, bw::CmpOp::Uge,
+                                        bw::CmpOp::Ule, bw::CmpOp::Ugt, bw::CmpOp::Slt, bw::CmpOp::Sge}) {
+                            if (++attempts > 256) break;
+                            auto candidate = variable.cmp(op, cx.constant(variable.width(), constant));
+                            if (candidate.dag_size() >= expression.dag_size()) continue;
+                            if (!points.empty() && refuted(candidate)) continue;
+                            auto proof = bw::equivalent(expression, candidate, 20000);
+                            if (!proof || !*proof) continue;
+                            llvm::IRBuilder<> builder(root);
+                            auto *value = Materializer(builder, lowering).emit(candidate);
+                            if (!value) continue;
+                            proofs.push_back({function.getName().str(), expression.str(), candidate.str()});
+                            root->replaceAllUsesWith(value);
+                            replaced = true;
+                            break;
+                        }
+                        if (replaced || attempts > 256) break;
+                    }
+                    if (replaced || attempts > 256) break;
+                }
+            }
+        }
+    } catch (const bw::Error &) {
+        // Resource exhaustion never authorizes an unproved replacement.
+    }
+    return proofs;
+}
+
+#else // TAROO_HAS_BITWRIGHT
+
+Result<std::size_t> simplify_mba(llvm::Function &, const MbaOptions &) { return std::size_t{0}; }
+Result<std::size_t> simplify_mba(llvm::Module &, const MbaOptions &) { return std::size_t{0}; }
+Result<std::vector<PredicateProof>> simplify_predicates(llvm::Module &) { return std::vector<PredicateProof>{}; }
+
+#endif
+
+} // namespace taroo::analysis

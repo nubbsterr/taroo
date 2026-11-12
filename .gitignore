@@ -1,0 +1,9 @@
+/build/
+/out/
+/.cache/
+compile_commands.json
+
+# VM-protected test samples (large, not redistributable)
+VmCorpus.*.dll
+VmCorpus.dll
+VmCorpus.pdb

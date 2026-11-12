@@ -1,0 +1,13 @@
+# Optional bounded bitvector proofs for native obfuscation recovery.
+option(TAROO_WITH_Z3 "Enable solver-checked constant simplification" OFF)
+add_library(taroo_z3 INTERFACE)
+add_library(taroo::z3 ALIAS taroo_z3)
+if(TAROO_WITH_Z3)
+    find_path(TAROO_Z3_INCLUDE_DIR z3++.h REQUIRED)
+    find_library(TAROO_Z3_LIBRARY NAMES z3 libz3 REQUIRED)
+    target_include_directories(taroo_z3 SYSTEM INTERFACE "${TAROO_Z3_INCLUDE_DIR}")
+    target_link_libraries(taroo_z3 INTERFACE "${TAROO_Z3_LIBRARY}")
+    target_compile_definitions(taroo_z3 INTERFACE TAROO_HAS_Z3=1)
+else()
+    target_compile_definitions(taroo_z3 INTERFACE TAROO_HAS_Z3=0)
+endif()

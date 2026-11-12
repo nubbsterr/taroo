@@ -1,0 +1,199 @@
+#include "taroo/analysis/program_module.hpp"
+
+#include "taroo/analysis/signature.hpp"
+#include "taroo/analysis/stack_promotion.hpp"
+#include "taroo/lift/function.hpp"
+#include "taroo/lift/module.hpp"
+#include "taroo/lift/optimize.hpp"
+#include "taroo/lift/runtime.hpp"
+#include "taroo/lift/state.hpp"
+
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+
+#include <algorithm>
+#include <format>
+
+namespace taroo::analysis {
+
+std::string import_function_name(std::string_view import_name) {
+    return std::format("import.{}", import_name);
+}
+
+namespace {
+
+llvm::Function *declare_lifted(llvm::Module &module, const std::string &name) {
+    if (llvm::Function *existing = module.getFunction(name)) return existing;
+    llvm::Type *ptr = llvm::PointerType::getUnqual(module.getContext());
+    auto *fn = llvm::Function::Create(llvm::FunctionType::get(ptr, {ptr, ptr}, false),
+                                      llvm::Function::ExternalLinkage, name, module);
+    fn->addParamAttr(0, llvm::Attribute::NoAlias);
+    return fn;
+}
+
+std::string import_label(const image::Import &import) {
+    if (!import.name.empty()) return import.name;
+    return std::format("{}#{}", import.module, import.ordinal.value_or(0));
+}
+
+} // namespace
+
+std::size_t resolve_indirect_calls(llvm::Module &module, const image::BinaryImage &image) {
+    llvm::Function *call_indirect = module.getFunction(std::string(lift::runtime::kCallIndirect));
+    if (call_indirect == nullptr) return 0;
+    std::vector<llvm::CallInst *> calls;
+    for (llvm::User *user : call_indirect->users())
+        if (auto *call = llvm::dyn_cast<llvm::CallInst>(user)) calls.push_back(call);
+
+    std::size_t rewritten = 0;
+    for (llvm::CallInst *call : calls) {
+        auto *load = llvm::dyn_cast<llvm::CallInst>(call->getArgOperand(2));
+        if (load == nullptr || load->getCalledFunction() == nullptr ||
+            load->getCalledFunction()->getName() != lift::runtime::read_name(64))
+            continue;
+        auto *slot = llvm::dyn_cast<llvm::ConstantInt>(load->getArgOperand(1));
+        if (slot == nullptr) continue;
+        std::string name;
+        if (const image::Import *import = image.import_at_slot(slot->getZExtValue())) {
+            name = import_function_name(import_label(*import));
+        } else {
+            auto pointer = std::ranges::lower_bound(image.pointers(), slot->getZExtValue(), {},
+                                                    &std::pair<std::uint64_t, std::uint64_t>::first);
+            if (pointer == image.pointers().end() || pointer->first != slot->getZExtValue() ||
+                !image.is_executable(pointer->second))
+                continue;
+            name = lift::function_name(pointer->second);
+        }
+        llvm::Function *target = declare_lifted(module, name);
+        auto *direct = llvm::CallInst::Create(target, {call->getArgOperand(0), call->getArgOperand(1)},
+                                              "", call->getIterator());
+        direct->copyMetadata(*call);
+        call->replaceAllUsesWith(direct);
+        call->eraseFromParent();
+        ++rewritten;
+    }
+    return rewritten;
+}
+
+std::size_t emit_dispatcher(llvm::Module &module, const discover::Program &program) {
+    llvm::LLVMContext &ctx = module.getContext();
+    llvm::FunctionCallee callee = lift::runtime::call_indirect(module);
+    auto *dispatch = llvm::cast<llvm::Function>(callee.getCallee());
+    if (!dispatch->isDeclaration()) return 0;
+    dispatch->setLinkage(llvm::Function::InternalLinkage);
+    dispatch->removeFnAttr(llvm::Attribute::NoUnwind);
+    llvm::Value *state = dispatch->getArg(0);
+    llvm::Value *mem = dispatch->getArg(1);
+    llvm::Value *target = dispatch->getArg(2);
+
+    llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx, "entry", dispatch));
+    auto *other = llvm::BasicBlock::Create(ctx, "unresolved", dispatch);
+    std::vector<std::pair<std::uint64_t, llvm::Function *>> cases;
+    for (const auto &[entry, info] : program.functions())
+        if (llvm::Function *fn = module.getFunction(lift::function_name(entry)); fn && !fn->isDeclaration())
+            cases.emplace_back(entry, fn);
+    auto *sw = b.CreateSwitch(target, other, static_cast<unsigned>(cases.size()));
+    for (const auto &[entry, fn] : cases) {
+        auto *block = llvm::BasicBlock::Create(ctx, lift::function_name(entry), dispatch);
+        llvm::IRBuilder<> cb(block);
+        llvm::CallInst *call = cb.CreateCall(fn, {state, mem});
+        call->setTailCall();
+        cb.CreateRet(call);
+        sw->addCase(b.getInt64(entry), block);
+    }
+    llvm::IRBuilder<> ob(other);
+    llvm::CallInst *call = ob.CreateCall(lift::runtime::unresolved(module), {state, mem, target});
+    call->setTailCall();
+    ob.CreateRet(call);
+    return cases.size();
+}
+
+Result<ProgramModule> lift_program(llvm::LLVMContext &context, const discover::Program &program,
+                                   const ProgramLiftOptions &options) {
+    const image::BinaryImage &image = program.image();
+    ProgramModule out;
+    out.module = lift::create_module(context, image.name(), image.arch());
+    lift::StateLayout layout(context, arch::RegisterFile::get(image.arch()));
+
+    // Direct calls to import stubs (PLT, __stubs) name the import.
+    auto callee_name = [&image](std::uint64_t address) {
+        if (const image::Import *import = image.import_at_stub(address))
+            return import_function_name(import_label(*import));
+        return lift::function_name(address);
+    };
+
+    for (const auto &[entry, info] : program.functions()) {
+        if (!info.ok()) {
+            out.failed.emplace_back(entry, info.error);
+            continue;
+        }
+        if (image.import_at_stub(entry)) continue; // a stub, not a function
+        lift::FunctionOptions fn_options;
+        fn_options.abi_flags_dead = options.abi_flags_dead;
+        fn_options.jump_targets = &info.jump_tables;
+        fn_options.tail_call_targets = &info.pointer_tail_calls;
+        std::map<std::uint64_t, std::string> import_tail_calls;
+        for (const auto &[site, slot] : info.import_tail_calls)
+            if (const image::Import *import = image.import_at_slot(slot))
+                import_tail_calls[site] = import_function_name(import_label(*import));
+        fn_options.import_tail_calls = &import_tail_calls;
+        fn_options.callee_name = callee_name;
+        fn_options.mark_returns = options.analysis_markers;
+        fn_options.dispatch_indirect_jumps = options.dispatcher;
+        fn_options.block_budget = options.block_budget;
+        for (const discover::ExceptionHandler &h : info.handlers)
+            if (h.in_function()) fn_options.exception_edges.push_back({h.try_begin, h.try_end, h.target});
+        fn_options.is_noreturn = [&program, &image](std::uint64_t address) {
+            if (const image::Import *import = image.import_at_stub(address))
+                return discover::is_noreturn_import(import->name);
+            const discover::FunctionInfo *callee = program.function(address);
+            return callee != nullptr && callee->noreturn;
+        };
+        fn_options.is_noreturn_call = [&info, &image](std::uint64_t site) {
+            auto slot = info.import_calls.find(site);
+            if (slot == info.import_calls.end()) return false;
+            const image::Import *import = image.import_at_slot(slot->second);
+            return import != nullptr && discover::is_noreturn_import(import->name);
+        };
+        auto fn = lift::translate_function(*out.module, layout, *info.cfg, fn_options);
+        if (!fn) {
+            out.failed.emplace_back(entry, fn.error().message);
+            continue;
+        }
+        if (auto name = image.name_for(entry))
+            (*fn)->addFnAttr("taroo.symbol", *name);
+        // Per-function facts need functions to stay separate.
+        if (options.analysis_markers) (*fn)->addFnAttr(llvm::Attribute::NoInline);
+        ++out.lifted;
+    }
+
+    if (options.dispatcher) {
+        emit_dispatcher(*out.module, program);
+        // Analyses read a dispatched call as an unknown callee, not as a
+        // call to every function.
+        if (options.analysis_markers)
+            if (llvm::Function *dispatch = out.module->getFunction(lift::runtime::kCallIndirect))
+                dispatch->addFnAttr(llvm::Attribute::NoInline);
+    }
+    if (options.optimize) {
+        lift::optimize(*out.module);
+        // Import slots become constant addresses only after optimization;
+        // resolve them, then clean up again.
+        bool again = resolve_indirect_calls(*out.module, image) != 0;
+        if (options.promote_stack) {
+            StackPromotionStats stats =
+                promote_stack(*out.module, program, default_calling_convention(image));
+            out.stack_promoted = stats.promoted;
+            again |= stats.promoted != 0;
+        }
+        if (again) lift::optimize(*out.module);
+    } else {
+        resolve_indirect_calls(*out.module, image);
+    }
+    return out;
+}
+
+} // namespace taroo::analysis

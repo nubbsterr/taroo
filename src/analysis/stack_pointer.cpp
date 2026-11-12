@@ -1,0 +1,245 @@
+#include "taroo/analysis/stack_pointer.hpp"
+
+#include "taroo/lift/runtime.hpp"
+
+#include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/CFG.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
+
+#include <algorithm>
+
+namespace taroo::analysis {
+
+SpValue SpValue::meet(const SpValue &o) const {
+    if (kind == Top) return o;
+    if (o.kind == Top) return *this;
+    if (kind == Bottom || o.kind == Bottom || kind != o.kind) return bottom();
+    if (kind == Const && value != o.value) return bottom();
+    return *this;
+}
+
+namespace {
+
+bool calls(const llvm::Instruction &inst, std::string_view name) {
+    const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    return call != nullptr && call->getCalledFunction() != nullptr &&
+           call->getCalledFunction()->getName() == llvm::StringRef(name.data(), name.size());
+}
+
+} // namespace
+
+bool StackPointerAnalysis::is_guest_call(const llvm::Instruction &inst) {
+    const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst);
+    if (call == nullptr || call->getCalledFunction() == nullptr) return false;
+    llvm::StringRef name = call->getCalledFunction()->getName();
+    return name.starts_with("sub_") || name.starts_with("import.") ||
+           calls(inst, lift::runtime::kCallIndirect);
+}
+
+StackPointerAnalysis::StackPointerAnalysis(const llvm::Function &fn, std::uint64_t entry,
+                                           std::uint64_t sp_field, std::int64_t callee_return_adjust,
+                                           std::vector<std::uint64_t> frame_fields)
+    : fn_(fn), layout_(fn.getParent()->getDataLayout()), entry_(entry), sp_field_(sp_field),
+      callee_adjust_(callee_return_adjust), frame_fields_(std::move(frame_fields)) {
+    compute();
+}
+
+bool StackPointerAnalysis::is_state_field(const llvm::Value *pointer, std::uint64_t field) const {
+    std::int64_t found = 0;
+    const llvm::Value *base = llvm::GetPointerBaseWithConstantOffset(pointer, found, layout_);
+    return base == fn_.getArg(0) && static_cast<std::uint64_t>(found) == field;
+}
+
+std::optional<std::size_t> StackPointerAnalysis::tracked_field(const llvm::Value *pointer) const {
+    if (is_sp_field(pointer)) return 0;
+    for (std::size_t i = 0; i < frame_fields_.size(); ++i)
+        if (is_state_field(pointer, frame_fields_[i])) return i + 1;
+    return std::nullopt;
+}
+
+SpValue StackPointerAnalysis::offset(const llvm::Value *value) const { return offset(value, 0); }
+
+SpValue StackPointerAnalysis::offset(const llvm::Value *value, int depth) const {
+    if (depth > 32) return SpValue::bottom();
+    if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(value)) {
+        // Other registers never hold stack addresses here: storing one there
+        // is an escape the promotion checks separately.
+        if (!tracked_field(load->getPointerOperand())) return SpValue::not_sp();
+        auto it = loads_.find(load);
+        return it == loads_.end() ? SpValue{} : it->second;
+    }
+    if (llvm::isa<llvm::Constant>(value) || llvm::isa<llvm::Argument>(value)) return SpValue::not_sp();
+    if (const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value)) {
+        if (std::optional<std::int64_t> c = known_constant(binary->getOperand(1))) {
+            SpValue base = offset(binary->getOperand(0), depth + 1);
+            if (base.kind != SpValue::Const) return base;
+            switch (binary->getOpcode()) {
+            case llvm::Instruction::Add: return base.plus(*c);
+            case llvm::Instruction::Sub: return base.plus(-*c);
+            case llvm::Instruction::Or:
+                if (llvm::cast<llvm::PossiblyDisjointInst>(binary)->isDisjoint()) return base.plus(*c);
+                return SpValue::bottom();
+            default: return SpValue::bottom();
+            }
+        }
+    }
+    if (const auto *phi = llvm::dyn_cast<llvm::PHINode>(value)) {
+        // Phis do not count against the depth (a run of `if (x) f();` makes
+        // a phi chain as long as the run; cycles end at phis_in_progress_),
+        // and are remembered within a round (phis feeding phis).
+        if (auto memo = phi_memo_.find(phi); memo != phi_memo_.end()) return memo->second;
+        if (!phis_in_progress_.insert(phi).second) return SpValue{}; // cycle: optimistic
+        SpValue result;
+        for (const llvm::Value *in : phi->incoming_values()) result = result.meet(offset(in, 0));
+        phis_in_progress_.erase(phi);
+        if (phis_in_progress_.empty()) phi_memo_[phi] = result; // not one resting on an optimistic cycle
+        return result;
+    }
+    // Anything else: not SP-derived when no operand is; otherwise unknown.
+    // (Calls return values the callee computed: not the caller's SP.)
+    if (llvm::isa<llvm::CallInst>(value)) return SpValue::not_sp();
+    if (const auto *inst = llvm::dyn_cast<llvm::Instruction>(value)) {
+        for (const llvm::Value *op : inst->operands()) {
+            SpValue o = offset(op, depth + 1);
+            if (o.kind == SpValue::Const || o.kind == SpValue::Bottom) return SpValue::bottom();
+        }
+        return SpValue::not_sp();
+    }
+    return SpValue::bottom();
+}
+
+std::optional<std::int64_t> StackPointerAnalysis::known_constant(const llvm::Value *value) const {
+    if (const auto *c = llvm::dyn_cast<llvm::ConstantInt>(value); c && c->getBitWidth() <= 64)
+        return c->getSExtValue();
+    if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(value))
+        if (auto it = constant_loads_.find(load); it != constant_loads_.end()) return it->second;
+    return std::nullopt;
+}
+
+bool StackPointerAnalysis::preserves(const llvm::Function *callee, std::uint64_t field, int depth) const {
+    if (callee == nullptr || callee->isDeclaration() || depth > 8) return false;
+    auto [it, inserted] = preserves_.try_emplace({callee, field}, false);
+    if (!inserted) return it->second; // known, or in progress (assumed not)
+    auto at_field = [&](const llvm::Value *pointer) {
+        std::int64_t found = 0;
+        const llvm::Value *base = llvm::GetPointerBaseWithConstantOffset(pointer, found, layout_);
+        return base == callee->getArg(0) && static_cast<std::uint64_t>(found) == field;
+    };
+    for (const llvm::BasicBlock &block : *callee)
+        for (const llvm::Instruction &inst : block) {
+            if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+                if (!at_field(store->getPointerOperand())) continue;
+                const auto *load = llvm::dyn_cast<llvm::LoadInst>(store->getValueOperand());
+                if (load == nullptr || !at_field(load->getPointerOperand())) return false;
+            } else if (is_guest_call(inst)) {
+                if (!preserves(llvm::cast<llvm::CallInst>(inst).getCalledFunction(), field, depth + 1)) return false;
+            } else if (const auto *call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
+                // Runtime calls that take the State may write any field —
+                // unless they only read their arguments (the return-site
+                // marker reads the State so the flush cannot sink past it).
+                if (!llvm::isModSet(call->getMemoryEffects().getModRef(llvm::IRMemLocation::ArgMem))) continue;
+                for (const llvm::Value *arg : call->args())
+                    if (arg == callee->getArg(0)) return false;
+            }
+        }
+    preserves_[{callee, field}] = true;
+    return true;
+}
+
+void StackPointerAnalysis::compute() {
+    using Fields = std::vector<SpValue>; // [0] = SP, then frame registers
+    llvm::ReversePostOrderTraversal<const llvm::Function *> order(&fn_);
+    std::map<const llvm::BasicBlock *, Fields> in;
+    Fields start(1 + frame_fields_.size(), SpValue::not_sp());
+    start[0] = SpValue::constant(0); // frame registers hold the caller's values at entry
+    in[&fn_.getEntryBlock()] = start;
+    for (int round = 0; round < 64; ++round) {
+        // A round that changes nothing leaves the memo consistent with it.
+        phi_memo_.clear();
+        bool changed = false;
+        for (const llvm::BasicBlock *block : order) {
+            auto found = in.find(block);
+            if (found == in.end()) continue; // not reached yet
+            Fields cur = found->second;
+            // Constants stored to State fields in this block, by field.
+            std::map<std::uint64_t, std::int64_t> constants;
+            auto state_field = [&](const llvm::Value *pointer) -> std::optional<std::uint64_t> {
+                std::int64_t at = 0;
+                const llvm::Value *base = llvm::GetPointerBaseWithConstantOffset(pointer, at, layout_);
+                if (base != fn_.getArg(0) || at < 0) return std::nullopt;
+                return static_cast<std::uint64_t>(at);
+            };
+            for (const llvm::Instruction &inst : *block) {
+                if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+                    if (auto field = state_field(load->getPointerOperand()))
+                        if (auto c = constants.find(*field); c != constants.end()) constant_loads_[load] = c->second;
+                }
+                if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+                    if (auto field = state_field(store->getPointerOperand())) {
+                        if (auto c = known_constant(store->getValueOperand()))
+                            constants[*field] = *c;
+                        else
+                            constants.erase(*field);
+                    }
+                }
+                if (is_guest_call(inst)) {
+                    const llvm::Function *callee = llvm::cast<llvm::CallInst>(inst).getCalledFunction();
+                    std::erase_if(constants, [&](const auto &entry) { return !preserves(callee, entry.first); });
+                }
+                if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&inst)) {
+                    if (auto field = tracked_field(load->getPointerOperand())) {
+                        SpValue &slot = loads_[load];
+                        SpValue next = slot.meet(cur[*field]);
+                        if (!(next == slot)) {
+                            slot = next;
+                            changed = true;
+                        }
+                    }
+                } else if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
+                    if (auto field = tracked_field(store->getPointerOperand())) {
+                        cur[*field] = offset(store->getValueOperand());
+                        if (*field != 0 && cur[*field].is_const()) frame_holds_sp_.insert(*field);
+                    }
+                } else if (is_guest_call(inst)) {
+                    calls_[llvm::cast<llvm::CallInst>(&inst)] = cur[0];
+                    // Callees pop the return address; frame registers are
+                    // callee-saved.
+                    cur[0] = cur[0].plus(callee_adjust_);
+                } else if (calls(inst, lift::runtime::kReturnSite)) {
+                    const auto *call = llvm::cast<llvm::CallInst>(&inst);
+                    // Only this function's own returns (not inlined callees').
+                    auto *owner = llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(1));
+                    if (owner != nullptr && owner->getZExtValue() == entry_) returns_[call] = cur[0];
+                }
+            }
+            for (const llvm::BasicBlock *succ : llvm::successors(block)) {
+                auto [it, inserted] = in.try_emplace(succ, cur);
+                if (inserted) {
+                    changed = true;
+                    continue;
+                }
+                for (std::size_t i = 0; i < cur.size(); ++i) {
+                    SpValue next = it->second[i].meet(cur[i]);
+                    if (!(next == it->second[i])) {
+                        it->second[i] = next;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if (!changed) break;
+    }
+    phi_memo_.clear(); // out of rounds unsettled: later queries start afresh
+}
+
+SpValue StackPointerAnalysis::at_returns() const {
+    SpValue result;
+    for (const auto &[call, value] : returns_) result = result.meet(value);
+    return result;
+}
+
+} // namespace taroo::analysis

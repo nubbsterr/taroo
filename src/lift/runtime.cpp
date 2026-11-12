@@ -1,0 +1,154 @@
+#include "taroo/lift/runtime.hpp"
+
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/Module.h>
+#include <llvm/Support/ModRef.h>
+
+#include <format>
+#include <string>
+
+namespace taroo::lift::runtime {
+
+std::string read_name(unsigned bits) { return std::format("{}_{}", kReadBytes, bits); }
+std::string write_name(unsigned bits) { return std::format("{}_{}", kWriteBytes, bits); }
+
+bool has_scalar_access(unsigned bits) noexcept {
+    return bits == 8 || bits == 16 || bits == 32 || bits == 64;
+}
+
+namespace {
+
+enum class Effects { GuestRead, GuestWrite, Any };
+
+// Guest memory lives behind the opaque `mem` token, never in IR-visible
+// memory: telling LLVM so (inaccessiblemem) lets it keep the promoted State
+// in registers across guest loads and stores.
+llvm::FunctionCallee declare(llvm::Module &module, std::string_view name, llvm::Type *result,
+                             std::initializer_list<llvm::Type *> params,
+                             Effects effects = Effects::Any) {
+    auto *type = llvm::FunctionType::get(result, llvm::ArrayRef(params.begin(), params.size()),
+                                         false);
+    llvm::FunctionCallee callee =
+        module.getOrInsertFunction(llvm::StringRef(name.data(), name.size()), type);
+    if (auto *fn = llvm::dyn_cast<llvm::Function>(callee.getCallee())) {
+        fn->addFnAttr(llvm::Attribute::NoUnwind);
+        if (effects != Effects::Any) {
+            fn->addFnAttr(llvm::Attribute::WillReturn);
+            llvm::ModRefInfo mode = effects == Effects::GuestRead ? llvm::ModRefInfo::Ref
+                                                                  : llvm::ModRefInfo::ModRef;
+            llvm::MemoryEffects memory = llvm::MemoryEffects::inaccessibleMemOnly(mode);
+            // The byte-buffer variants also touch their argument buffer.
+            if (params.size() == 4 && params.begin()[2]->isPointerTy()) memory |= llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef);
+            fn->setMemoryEffects(memory);
+        }
+    }
+    return callee;
+}
+
+llvm::Type *ptr(llvm::Module &m) { return llvm::PointerType::getUnqual(m.getContext()); }
+llvm::Type *i64(llvm::Module &m) { return llvm::Type::getInt64Ty(m.getContext()); }
+llvm::Type *void_type(llvm::Module &m) { return llvm::Type::getVoidTy(m.getContext()); }
+
+} // namespace
+
+llvm::FunctionCallee read(llvm::Module &m, unsigned bits) {
+    return declare(m, read_name(bits), llvm::IntegerType::get(m.getContext(), bits),
+                   {ptr(m), i64(m)}, Effects::GuestRead);
+}
+
+llvm::FunctionCallee write(llvm::Module &m, unsigned bits) {
+    return declare(m, write_name(bits), void_type(m),
+                   {ptr(m), i64(m), llvm::IntegerType::get(m.getContext(), bits)},
+                   Effects::GuestWrite);
+}
+
+llvm::FunctionCallee read_bytes(llvm::Module &m) {
+    return declare(m, kReadBytes, void_type(m), {ptr(m), i64(m), ptr(m), i64(m)},
+                   Effects::GuestRead);
+}
+
+llvm::FunctionCallee write_bytes(llvm::Module &m) {
+    return declare(m, kWriteBytes, void_type(m), {ptr(m), i64(m), ptr(m), i64(m)},
+                   Effects::GuestWrite);
+}
+
+llvm::FunctionCallee fault(llvm::Module &m) {
+    return declare(m, kFault, void_type(m), {ptr(m), ptr(m), i64(m), ptr(m)});
+}
+
+llvm::FunctionCallee stop(llvm::Module &m) {
+    return declare(m, kStop, void_type(m), {ptr(m), ptr(m), i64(m), ptr(m)});
+}
+
+llvm::FunctionCallee opaque(llvm::Module &m) {
+    auto callee = declare(m, kOpaque, void_type(m), {ptr(m), ptr(m), ptr(m), ptr(m), ptr(m)});
+    if (auto *fn = llvm::dyn_cast<llvm::Function>(callee.getCallee())) {
+        // CPU state and operand/result buffers are explicit pointer arguments.
+        // Guest memory and environment effects are behind the memory token.
+        // An opaque operation cannot mutate unrelated IR-visible memory (e.g.
+        // RSP when the state argument is null). Keep side effects and possible
+        // nonreturn, while preventing spurious register clobbers across it.
+        fn->setMemoryEffects(llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::ModRef) |
+                             llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef));
+    }
+    return callee;
+}
+
+llvm::FunctionCallee monitor_arm(llvm::Module &m) {
+    return declare(m, kMonitorArm, void_type(m), {ptr(m), i64(m), i64(m)}, Effects::GuestWrite);
+}
+
+llvm::FunctionCallee monitor_check(llvm::Module &m) {
+    return declare(m, kMonitorCheck, llvm::Type::getInt1Ty(m.getContext()),
+                   {ptr(m), i64(m), i64(m)}, Effects::GuestWrite);
+}
+
+llvm::FunctionCallee call_indirect(llvm::Module &m) {
+    return declare(m, kCallIndirect, ptr(m), {ptr(m), ptr(m), i64(m)});
+}
+
+llvm::FunctionCallee environment(llvm::Module &m) {
+    llvm::Type *i32 = llvm::Type::getInt32Ty(m.getContext());
+    return declare(m, kEnvironment, i64(m), {ptr(m), i32, i32, i64(m)}, Effects::GuestWrite);
+}
+
+llvm::FunctionCallee unwind(llvm::Module &m) {
+    return declare(m, kUnwind, i64(m), {ptr(m), i64(m)}, Effects::GuestRead);
+}
+
+llvm::FunctionCallee unresolved(llvm::Module &m) {
+    return declare(m, kUnresolved, ptr(m), {ptr(m), ptr(m), i64(m)});
+}
+
+llvm::FunctionCallee tick(llvm::Module &m) {
+    return declare(m, kTick, llvm::Type::getInt1Ty(m.getContext()), {ptr(m)},
+                   Effects::GuestWrite);
+}
+
+llvm::FunctionCallee return_site(llvm::Module &m) {
+    // __taroo_return_site(ptr state, i64 function, i64 pc): a marker on a
+    // guest return. It reads the state (argmem Ref) so the register flush
+    // before the return cannot be sunk past it into a shared tail block (the
+    // scanner reads the register file at the marker). nomerge keeps one
+    // marker per return (merged, it would see several returns' state).
+    llvm::FunctionCallee callee = declare(m, kReturnSite, void_type(m), {ptr(m), i64(m), i64(m)}, Effects::GuestWrite);
+    if (auto *fn = llvm::dyn_cast<llvm::Function>(callee.getCallee())) {
+        fn->addFnAttr(llvm::Attribute::NoMerge);
+        // Writes inaccessible memory (a side effect, so it is never dead) and
+        // reads its argument state (so the register flush cannot sink past).
+        fn->setMemoryEffects(llvm::MemoryEffects::inaccessibleMemOnly(llvm::ModRefInfo::ModRef) |
+                             llvm::MemoryEffects::argMemOnly(llvm::ModRefInfo::Ref));
+    }
+    return callee;
+}
+
+llvm::FunctionCallee jump_site(llvm::Module &m) {
+    // Writes inaccessible memory so optimization keeps it; nomerge keeps one
+    // call per jump site (tail merging would turn the site into a phi).
+    llvm::FunctionCallee callee =
+        declare(m, kJumpSite, void_type(m), {i64(m), i64(m)}, Effects::GuestWrite);
+    if (auto *fn = llvm::dyn_cast<llvm::Function>(callee.getCallee())) fn->addFnAttr(llvm::Attribute::NoMerge);
+    return callee;
+}
+
+} // namespace taroo::lift::runtime

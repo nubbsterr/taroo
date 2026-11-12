@@ -1,0 +1,99 @@
+#include "taroo/sem/lifter.hpp"
+
+#include <format>
+
+namespace taroo::sem {
+
+bool abi_compatible() noexcept { return archsem::abi_compatible(); }
+
+archsem::Arch to_archsem(Arch arch) noexcept {
+    switch (arch) {
+    case Arch::X86_64: return archsem::Arch::X86_64;
+    case Arch::AArch64: return archsem::Arch::AArch64;
+    }
+    return archsem::Arch::X86_64;
+}
+
+ErrorCode to_error_code(archsem::Status status) noexcept {
+    switch (status) {
+    case archsem::Status::InvalidArgument: return ErrorCode::InvalidArgument;
+    case archsem::Status::DecodeFailed: return ErrorCode::DecodeFailed;
+    case archsem::Status::Unsupported: return ErrorCode::Unsupported;
+    case archsem::Status::LiftFailed: return ErrorCode::LiftFailed;
+    case archsem::Status::Incomplete: return ErrorCode::Incomplete;
+    default: return ErrorCode::Internal;
+    }
+}
+
+Result<Lifter> Lifter::create(Arch arch, const LiftOptions &options) {
+    if (!abi_compatible())
+        return make_error(ErrorCode::Internal,
+                          std::format("archsem ABI mismatch: header v{}, library v{}",
+                                      ARCHSEM_ABI_VERSION, archsem_abi_version()));
+    try {
+        archsem::LifterOptions raw_options(options.optimize);
+        auto raw = std::make_unique<archsem::Lifter>(to_archsem(arch), raw_options);
+        std::unique_ptr<archsem::Lifter> unoptimized;
+        if (options.optimize)
+            unoptimized = std::make_unique<archsem::Lifter>(to_archsem(arch),
+                                                            archsem::LifterOptions(false));
+        return Lifter(arch, std::move(raw), std::move(unoptimized), options.optimize);
+    } catch (const archsem::Error &error) {
+        return make_error(to_error_code(error.status()), error.what());
+    }
+}
+
+Result<Fragment> Lifter::lift_instruction(std::span<const std::uint8_t> bytes,
+                                          std::uint64_t address) const {
+    if (bytes.empty()) return make_error(ErrorCode::InvalidArgument, "no bytes to lift");
+    archsem::Result<Fragment> result = raw_->try_lift(bytes.data(), bytes.size(), address);
+    if (!result || !result.value) {
+        std::string message = result.message.empty()
+                                  ? std::string(archsem::to_string(result.status))
+                                  : std::move(result.message);
+        return make_error(to_error_code(result.status),
+                          std::format("0x{:x}: {}", address, message));
+    }
+    return std::move(*result.value);
+}
+
+archsem::Image make_archsem_image(const image::BinaryImage &image, bool executable_only) {
+    return archsem::Image::reader(
+        [&image, executable_only](std::uint64_t address, std::uint8_t *out, std::size_t len) {
+            if (executable_only && len != 0 &&
+                (!image.is_executable(address) || !image.is_executable(address + len - 1)))
+                return false;
+            return image.read(address, std::span<std::uint8_t>(out, len));
+        });
+}
+
+Result<Function> Lifter::discover(const image::BinaryImage &image, std::uint64_t entry,
+                                  const DiscoverOptions &options) const {
+    if (image.arch() != arch_)
+        return make_error(ErrorCode::InvalidArgument,
+                          std::format("image is {}, lifter is {}", to_string(image.arch()),
+                                      to_string(arch_)));
+    archsem::DiscoveryOptions raw;
+    raw.keep_partial = options.keep_partial;
+    raw.additional_entries = options.additional_entries;
+    raw.scope = options.scope;
+    raw.extra_scopes = options.extra_scopes;
+    raw.max_instructions = options.max_instructions;
+    raw.max_blocks = options.max_blocks;
+    try {
+        archsem::Image source = make_archsem_image(image, options.executable_only);
+        archsem::Result<Function> result = raw_->try_discover(source, entry, raw);
+        if (!result.value && unoptimized_ && result.status == archsem::Status::LiftFailed)
+            result = unoptimized_->try_discover(source, entry, raw);
+        if (result.value) return std::move(*result.value);
+        return make_error(to_error_code(result.status),
+                          std::format("0x{:x}: {}", entry,
+                                      result.message.empty()
+                                          ? std::string(archsem::to_string(result.status))
+                                          : result.message));
+    } catch (const archsem::Error &error) {
+        return make_error(to_error_code(error.status()), error.what());
+    }
+}
+
+} // namespace taroo::sem

@@ -1,0 +1,161 @@
+#include "loader_internal.hpp"
+
+#include <llvm/DebugInfo/DWARF/DWARFContext.h>
+#include <llvm/DebugInfo/DWARF/DWARFDebugFrame.h>
+#include <llvm/Object/Binary.h>
+#include <llvm/Object/MachOUniversal.h>
+#include <llvm/Object/ObjectFile.h>
+#include <llvm/Support/MemoryBuffer.h>
+
+namespace taroo::image {
+namespace detail {
+
+Result<void> check_arch(Arch actual, const LoadOptions &options) {
+    if (options.arch && *options.arch != actual)
+        return make_error(ErrorCode::InvalidArgument,
+                          std::format("file is {}, but {} was requested", to_string(actual),
+                                      to_string(*options.arch)));
+    return {};
+}
+
+void add_object_symbols(const llvm::object::ObjectFile &obj, ImageBuilder &builder) {
+    using llvm::object::SymbolRef;
+    for (const SymbolRef &sym : obj.symbols()) {
+        auto flags = sym.getFlags();
+        if (!ok(flags) || (*flags & SymbolRef::SF_Undefined)) continue;
+        auto name = sym.getName();
+        auto address = sym.getAddress();
+        auto type = sym.getType();
+        if (!ok(name) || !ok(address) || !ok(type) || name->empty()) continue;
+
+        Symbol symbol;
+        symbol.name = name->str();
+        symbol.address = *address;
+        switch (*type) {
+        case SymbolRef::ST_Function: symbol.kind = SymbolKind::Function; break;
+        case SymbolRef::ST_Data: symbol.kind = SymbolKind::Data; break;
+        case SymbolRef::ST_File:
+        case SymbolRef::ST_Debug: continue;
+        default: break;
+        }
+        if (auto *elf = llvm::dyn_cast<llvm::object::ELFObjectFileBase>(&obj))
+            symbol.size = llvm::object::ELFSymbolRef(sym).getSize();
+        if (symbol.kind == SymbolKind::Function)
+            builder.add_seed(symbol.address, SeedSource::Symbol,
+                             symbol.size ? std::optional(symbol.size) : std::nullopt);
+        builder.add_symbol(std::move(symbol));
+    }
+}
+
+void add_unwind_seeds(const llvm::object::ObjectFile &obj, ImageBuilder &builder) {
+    auto context = llvm::DWARFContext::create(
+        obj, llvm::DWARFContext::ProcessDebugRelocations::Ignore, nullptr, "",
+        [](llvm::Error error) { llvm::consumeError(std::move(error)); },
+        [](llvm::Error error) { llvm::consumeError(std::move(error)); });
+    auto frame = context->getEHFrame();
+    if (!ok(frame) || *frame == nullptr) return;
+    for (const llvm::dwarf::FrameEntry &entry : (*frame)->entries()) {
+        const auto *fde = llvm::dyn_cast<llvm::dwarf::FDE>(&entry);
+        if (fde == nullptr || fde->getInitialLocation() == 0) continue;
+        builder.add_seed(fde->getInitialLocation(), SeedSource::UnwindTable,
+                         fde->getAddressRange());
+        if (std::optional<std::uint64_t> lsda = fde->getLSDAAddress(); lsda && *lsda != 0) {
+            std::uint64_t personality = 0;
+            if (const llvm::dwarf::CIE *cie = fde->getLinkedCIE())
+                personality = cie->getPersonalityAddress().value_or(0);
+            builder.add_unwind_handler({.begin = fde->getInitialLocation(),
+                                        .end = fde->getInitialLocation() + fde->getAddressRange(),
+                                        .routine = personality,
+                                        .data = *lsda});
+        }
+    }
+}
+
+} // namespace detail
+
+namespace {
+
+Result<BinaryImage> load_object(const llvm::object::ObjectFile &obj, const detail::LoadInput &in) {
+    if (auto *coff = llvm::dyn_cast<llvm::object::COFFObjectFile>(&obj))
+        return detail::load_coff(*coff, in);
+    if (auto *elf = llvm::dyn_cast<llvm::object::ELF64LEObjectFile>(&obj))
+        return detail::load_elf(*elf, in);
+    if (auto *macho = llvm::dyn_cast<llvm::object::MachOObjectFile>(&obj))
+        return detail::load_macho(*macho, in);
+    return make_error(ErrorCode::Unsupported,
+                      std::format("{}: unsupported object format '{}'", in.name,
+                                  obj.getFileFormatName().str()));
+}
+
+Result<BinaryImage> load_buffer(std::shared_ptr<const void> storage,
+                                std::span<const std::uint8_t> bytes, std::string name,
+                                const LoadOptions &options) {
+    llvm::MemoryBufferRef ref(
+        llvm::StringRef(reinterpret_cast<const char *>(bytes.data()), bytes.size()), name);
+    auto binary = llvm::object::createBinary(ref);
+    if (!binary)
+        return make_error(ErrorCode::DecodeFailed,
+                          std::format("{}: {}", name, detail::message(binary.takeError())));
+
+    detail::LoadInput in{bytes, std::move(storage), name, options};
+
+    if (auto *fat = llvm::dyn_cast<llvm::object::MachOUniversalBinary>(binary->get())) {
+        std::string seen;
+        for (const auto &slice : fat->objects()) {
+            auto object = slice.getAsObjectFile();
+            if (!detail::ok(object)) continue;
+            auto arch = (*object)->getArch();
+            std::optional<Arch> mapped;
+            if (arch == llvm::Triple::x86_64) mapped = Arch::X86_64;
+            if (arch == llvm::Triple::aarch64) mapped = Arch::AArch64;
+            seen += std::string(seen.empty() ? "" : ", ") + slice.getArchFlagName();
+            if (!mapped || (options.arch && *options.arch != *mapped)) continue;
+            return detail::load_macho(**object, in);
+        }
+        return make_error(ErrorCode::Unsupported,
+                          std::format("{}: no usable slice in universal binary ({})", name, seen));
+    }
+
+    if (auto *obj = llvm::dyn_cast<llvm::object::ObjectFile>(binary->get()))
+        return load_object(*obj, in);
+    return make_error(ErrorCode::Unsupported, std::format("{}: not an object file", name));
+}
+
+} // namespace
+
+Result<BinaryImage> load_file(const std::filesystem::path &path, const LoadOptions &options) {
+    std::u8string utf8 = path.u8string();
+    std::string file(reinterpret_cast<const char *>(utf8.data()), utf8.size());
+    auto buffer = llvm::MemoryBuffer::getFile(file, /*IsText=*/false,
+                                              /*RequiresNullTerminator=*/false);
+    if (!buffer)
+        return make_error(ErrorCode::Io, std::format("{}: {}", file, buffer.getError().message()));
+    std::shared_ptr<llvm::MemoryBuffer> owned = std::move(*buffer);
+    std::span<const std::uint8_t> bytes(
+        reinterpret_cast<const std::uint8_t *>(owned->getBufferStart()), owned->getBufferSize());
+    return load_buffer(owned, bytes, path.filename().string(), options);
+}
+
+Result<BinaryImage> load_memory(std::vector<std::uint8_t> bytes, std::string name,
+                                const LoadOptions &options) {
+    auto owned = std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
+    std::span<const std::uint8_t> view(*owned);
+    return load_buffer(owned, view, std::move(name), options);
+}
+
+BinaryImage load_raw(std::vector<std::uint8_t> bytes, Arch arch, std::uint64_t base,
+                     std::optional<std::uint64_t> entry) {
+    auto owned = std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
+    ImageBuilder builder(Format::Raw, arch, "raw");
+    builder.set_image_base(base);
+    builder.add_segment({"RAW", base, owned->size(), Perm::Read | Perm::Write | Perm::Execute,
+                         std::span<const std::uint8_t>(*owned)});
+    if (entry) {
+        builder.set_entry(*entry);
+        builder.add_seed(*entry, SeedSource::Entry);
+    }
+    builder.keep_alive(std::move(owned));
+    return std::move(builder).build();
+}
+
+} // namespace taroo::image
