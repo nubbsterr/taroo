@@ -38,15 +38,16 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the source map and pass order.
 |-|-|-|
 | LLVM 21 (static, `/MT` on Windows) | yes | IR, optimizer, object loaders, ORC JIT (tests) |
 | [Architectura](https://github.com/valeria-org/architectura) `archsem-capi` (C ABI 4.9 or a later 4.x minor) | yes | Instruction decoding and typed RTL, via FFI. Fetched by CMake (`FetchContent`) at the commit pinned in `cmake/TarooArchsem.cmake` and built with Cargo; `-DARCHSEM_DIR=<checkout>` uses a local checkout instead. |
-| Rust ≥ 1.88 + Cargo | yes | Builds the archsem and bitwright static libraries |
-| bitwright `bitwright-ffi` | optional (`TAROO_WITH_BITWRIGHT`, default `ON`) | Bit-vector simplification and validation. PolyForm-Noncommercial-1.0.0 licensed; `-DTAROO_WITH_BITWRIGHT=OFF` builds without it. |
+| Rust + Cargo: ≥ 1.100 with bitwright, else ≥ 1.88 | yes | Builds the archsem and bitwright static libraries |
+| [bitwright](https://github.com/valeria-org/bitwright) `bitwright-ffi` (C ABI 2, MIT) | optional (`TAROO_WITH_BITWRIGHT`, default `ON`) | Bit-vector simplification and validation. Fetched by CMake at the release pinned in `cmake/TarooBitwright.cmake`; `-DBITWRIGHT_DIR=<checkout>` uses a local checkout, `-DTAROO_WITH_BITWRIGHT=OFF` builds without it. |
 | Z3 | optional (`cmake/TarooZ3.cmake`, off by default) | Proving selected constant expressions |
 
 ## Build (Windows)
 
-Requirements: LLVM 21 (static, `/MT`) with `llvm-config` on PATH, clang-cl/lld-link/ninja, Rust ≥ 1.88, Git,
-Visual Studio (MSVC STL, Windows SDK, DIA SDK), and optionally bitwright at `../bitwright` (`-DBITWRIGHT_DIR=...`).
-Architectura is fetched during configuration; pass `-DARCHSEM_DIR=...` to build against a local checkout.
+Requirements: LLVM 21 (static, `/MT`) with `llvm-config` on PATH, clang-cl/lld-link/ninja, Rust ≥ 1.100
+(≥ 1.88 with `-DTAROO_WITH_BITWRIGHT=OFF`), Git, and Visual Studio (MSVC STL, Windows SDK, DIA SDK).
+Architectura and bitwright are fetched during configuration; `-DARCHSEM_DIR=...` and `-DBITWRIGHT_DIR=...`
+build against local checkouts instead.
 
 ```
 cmake --preset debug
