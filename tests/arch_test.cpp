@@ -273,7 +273,8 @@ TEST(StateLayout, AArch64ScalarFpWriteZeroExtends) {
     lift::StateLayout host_layout(scratch, file);
     lift::StateBuffer buffer(host_layout);
     std::uint32_t v0 = reg(file, "v0"), x1 = reg(file, "x1"), x2 = reg(file, "x2");
-    buffer.set(v0, std::vector<std::uint64_t>{~0ull, ~0ull});
+    const unsigned limbs = (file.at(v0).bits + 63) / 64;
+    buffer.set(v0, std::vector<std::uint64_t>(limbs, ~0ull));
     buffer.set64(x1, ~0ull);
     buffer.set64(x2, 0xdeadbeefcafef00dull);
 
@@ -284,6 +285,8 @@ TEST(StateLayout, AArch64ScalarFpWriteZeroExtends) {
         l.write(b, s, {x1, 0, 32}, w2, WritePolicy::Default);
     });
 
-    EXPECT_EQ(buffer.get(v0), (std::vector<std::uint64_t>{0xcafef00dull, 0}));
+    std::vector<std::uint64_t> expected(limbs, 0);
+    expected[0] = 0xcafef00dull;
+    EXPECT_EQ(buffer.get(v0), expected);
     EXPECT_EQ(buffer.get64(x1), 0xcafef00dull);
 }

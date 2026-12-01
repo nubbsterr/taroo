@@ -4,7 +4,7 @@
 
 namespace taroo::sem {
 
-bool abi_compatible() noexcept { return archsem::abi_compatible(); }
+bool abi_compatible() noexcept { return archsem::abi_current(); }
 
 archsem::Arch to_archsem(Arch arch) noexcept {
     switch (arch) {
@@ -28,8 +28,9 @@ ErrorCode to_error_code(archsem::Status status) noexcept {
 Result<Lifter> Lifter::create(Arch arch, const LiftOptions &options) {
     if (!abi_compatible())
         return make_error(ErrorCode::Internal,
-                          std::format("archsem ABI mismatch: header v{}, library v{}",
-                                      ARCHSEM_ABI_VERSION, archsem_abi_version()));
+                          std::format("archsem ABI mismatch: header {}.{}, library {}.{}",
+                                      ARCHSEM_ABI_VERSION, ARCHSEM_ABI_MINOR_VERSION,
+                                      archsem_abi_version(), archsem_abi_minor_version()));
     try {
         archsem::LifterOptions raw_options(options.optimize);
         auto raw = std::make_unique<archsem::Lifter>(to_archsem(arch), raw_options);

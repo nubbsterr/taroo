@@ -26,8 +26,7 @@ vmflow_part2:
         jmp     vmflow_part3
 .Lvmflow_junk:
         # Junk the predicate protects. `push es` and `daa` are invalid in
-        # 64-bit mode, so these bytes never decode (archsem now lifts `in`),
-        # which is why a region records a reason instead of failing.
+        # 64-bit mode. Architectura lifts the first invalid instruction to #UD.
         .byte   0x06, 0x27
         .byte   0x00, 0x77
 

@@ -38,6 +38,8 @@ Result<void> check_translatable(const sem::FragmentRef &fragment, bool in_functi
     for (Node node : fragment.nodes()) {
         std::size_t i = index++;
         switch (node.kind()) {
+        case NodeKind::LoadTry:
+            return make_error(ErrorCode::Unsupported, "fault-reporting load requires a fallible memory callback");
         case NodeKind::Load:
         case NodeKind::LoadCond:
         case NodeKind::Store:
@@ -722,6 +724,20 @@ struct FragmentTranslator::Impl {
             if (!v) return std::unexpected(v.error());
             return write_register(n.reg(), *v, n.write_policy());
         }
+        case NodeKind::WriteRegCond: {
+            auto value = in(n, 0), condition = in(n, 1);
+            if (!value) return std::unexpected(value.error());
+            if (!condition) return std::unexpected(condition.error());
+            auto *fn = b.GetInsertBlock()->getParent();
+            auto *write = llvm::BasicBlock::Create(ctx(), "reg.write", fn);
+            auto *done = llvm::BasicBlock::Create(ctx(), "reg.done", fn);
+            b.CreateCondBr(as_bool(*condition), write, done);
+            b.SetInsertPoint(write);
+            if (auto result = write_register(n.reg(), *value, n.write_policy()); !result) return result;
+            b.CreateBr(done);
+            b.SetInsertPoint(done);
+            return {};
+        }
         case NodeKind::BinOp: return set(binop(n));
         case NodeKind::UnOp: return set(unop(n));
         case NodeKind::Compare: return set(compare(n));
@@ -842,7 +858,8 @@ struct FragmentTranslator::Impl {
             if (result != nullptr) return set(result);
             return {};
         }
-        case NodeKind::FpBinOp: {
+        case NodeKind::FpBinOp:
+        case NodeKind::FpFma: {
             std::vector<llvm::Value *> args;
             for (std::size_t i = 0; i < n.inputs().size(); ++i) {
                 auto v = in(n, i);
@@ -850,6 +867,12 @@ struct FragmentTranslator::Impl {
                 args.push_back(*v);
             }
             auto info = fragment.fp(index);
+            // ABI 4.9 omits FpInfo for the dedicated FMA node. The default
+            // three-operand form carries its rounding mode in the node view.
+            if (n.kind() == NodeKind::FpFma && !info &&
+                (n.inputs().size() != 3 || n.op_name() != "fma.Dynamic" ||
+                 n.detail() != "round_source=None, control=None"))
+                return make_error(ErrorCode::Unsupported, "fma with explicit rounding or control");
             auto r = fp_binary(n.fpop(), args, n.bits(), info);
             if (!r) return std::unexpected(r.error());
             define(n, *r);
@@ -857,6 +880,10 @@ struct FragmentTranslator::Impl {
                 define(*info->status(), llvm::ConstantInt::get(ity(fragment.bits_of(*info->status())), 0));
             return {};
         }
+        case NodeKind::FpFmaStatus:
+        case NodeKind::FpUnary:
+        case NodeKind::FpCompare:
+        case NodeKind::FpBinOpStatus:
         case NodeKind::Intrinsic: {
             if (auto info = fragment.fp(index)) {
                 auto r = fp_intrinsic(n, *info);
@@ -868,7 +895,8 @@ struct FragmentTranslator::Impl {
                            llvm::ConstantInt::get(ity(std::max<unsigned>(1, fragment.bits_of(*info->status()))), 0));
                 return {};
             }
-            return opaque_call(n, index);
+            if (n.kind() == NodeKind::Intrinsic) return opaque_call(n, index);
+            return make_error(ErrorCode::Unsupported, "typed floating-point operation without supported detail");
         }
         case NodeKind::AtomicRmw: {
             auto a = in(n, 0), v = in(n, 1);
@@ -931,6 +959,10 @@ struct FragmentTranslator::Impl {
             // Status: 0 on success, 1 on failure (AArch64 STXR convention).
             return set(b.CreateZExt(b.CreateNot(held), ity(32)));
         }
+        case NodeKind::ClearReservation:
+            // The runtime consumes the reservation on every check, including a miss.
+            b.CreateCall(runtime::monitor_check(module), {mem, b.getInt64(0), b.getInt64(0)});
+            return {};
         case NodeKind::Fence:
         case NodeKind::Commit: return {};
         case NodeKind::Fault: {

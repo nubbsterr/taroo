@@ -3,9 +3,9 @@
 Binary analysis framework in C++23: lifts x86-64 and AArch64 machine code to LLVM 21 IR and recovers
 clean, native-shaped functions from it, including obfuscated and virtualized code.
 
-Instruction semantics come from **Architectura** (`archsem`), consumed through its C API (`archsem-capi`)
-over FFI. Architectura is a proprietary dependency and is not part of this release; see
-[Dependencies](#dependencies).
+Instruction semantics come from [**Architectura**](https://github.com/valeria-org/architectura) (`archsem`),
+consumed through its C API (`archsem-capi`) over FFI. CMake fetches a pinned Architectura commit at configure
+time; see [Dependencies](#dependencies).
 
 ## What it does
 
@@ -37,16 +37,16 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the source map and pass order.
 | Dependency | Required | How it is used |
 |-|-|-|
 | LLVM 21 (static, `/MT` on Windows) | yes | IR, optimizer, object loaders, ORC JIT (tests) |
-| Architectura `archsem-capi` (C ABI minor version ≥ 1) | yes | Instruction decoding and typed RTL, via FFI. Built with Cargo from `ARCHSEM_DIR` (default `../architectura`). Not vendored. |
+| [Architectura](https://github.com/valeria-org/architectura) `archsem-capi` (C ABI 4.9 or a later 4.x minor) | yes | Instruction decoding and typed RTL, via FFI. Fetched by CMake (`FetchContent`) at the commit pinned in `cmake/TarooArchsem.cmake` and built with Cargo; `-DARCHSEM_DIR=<checkout>` uses a local checkout instead. |
 | Rust ≥ 1.88 + Cargo | yes | Builds the archsem and bitwright static libraries |
 | bitwright `bitwright-ffi` | optional (`TAROO_WITH_BITWRIGHT`, default `ON`) | Bit-vector simplification and validation. PolyForm-Noncommercial-1.0.0 licensed; `-DTAROO_WITH_BITWRIGHT=OFF` builds without it. |
 | Z3 | optional (`cmake/TarooZ3.cmake`, off by default) | Proving selected constant expressions |
 
 ## Build (Windows)
 
-Requirements: LLVM 21 (static, `/MT`) with `llvm-config` on PATH, clang-cl/lld-link/ninja, Rust ≥ 1.88,
-Visual Studio (MSVC STL, Windows SDK, DIA SDK), Architectura checked out at `../architectura`
-(override with `-DARCHSEM_DIR=...`), and optionally bitwright at `../bitwright` (`-DBITWRIGHT_DIR=...`).
+Requirements: LLVM 21 (static, `/MT`) with `llvm-config` on PATH, clang-cl/lld-link/ninja, Rust ≥ 1.88, Git,
+Visual Studio (MSVC STL, Windows SDK, DIA SDK), and optionally bitwright at `../bitwright` (`-DBITWRIGHT_DIR=...`).
+Architectura is fetched during configuration; pass `-DARCHSEM_DIR=...` to build against a local checkout.
 
 ```
 cmake --preset debug

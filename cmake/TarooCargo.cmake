@@ -59,7 +59,7 @@ function(taroo_cargo_staticlib target)
     if(WIN32)
         # `rustc --print native-static-libs` for a std staticlib.
         target_link_libraries(${target} INTERFACE
-            kernel32 advapi32 ntdll userenv ws2_32 bcrypt dbghelp)
+            kernel32 advapi32 ntdll userenv ws2_32 bcrypt dbghelp synchronization)
     else()
         find_package(Threads REQUIRED)
         target_link_libraries(${target} INTERFACE Threads::Threads ${CMAKE_DL_LIBS} m)

@@ -23,7 +23,8 @@ std::vector<RegisterIssue> check_registers(const arch::RegisterFile &file,
     for (Node node : fragment.nodes()) {
         switch (node.kind()) {
         case NodeKind::ReadReg:
-        case NodeKind::WriteReg: {
+        case NodeKind::WriteReg:
+        case NodeKind::WriteRegCond: {
             Register reg = node.reg();
             if (file.is_zero_register(key_of(reg))) break;
             if (auto slice = resolve(file, reg); !slice) report(reg, slice.error().message);
@@ -54,7 +55,8 @@ void RegisterSweep::add(const FragmentRef &fragment) {
     ++fragments_;
     if (touched_.empty()) touched_.assign(file_->registers().size(), false);
     for (Node node : fragment.nodes()) {
-        if (node.kind() != NodeKind::ReadReg && node.kind() != NodeKind::WriteReg) continue;
+        if (node.kind() != NodeKind::ReadReg && node.kind() != NodeKind::WriteReg &&
+            node.kind() != NodeKind::WriteRegCond) continue;
         ++accesses_;
         if (auto slice = resolve(*file_, node.reg())) touched_[slice->reg] = true;
     }

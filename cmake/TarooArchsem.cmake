@@ -1,27 +1,44 @@
 # Architectura's C API (archsem-capi), imported as archsem::archsem.
+#
+# Architectura (https://github.com/valeria-org/architectura) is fetched at the
+# pinned commit below. Set ARCHSEM_DIR to build against a local checkout
+# instead; it must provide C ABI 4.9 or a later 4.x minor.
 
-# taroo needs archsem C ABI minor version 1 (register enumeration, typed FP
-# and detail records), developed on Architectura's taroo-ffi branch.
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../architectura-taroo/archsem-capi")
-    set(_archsem_default "${CMAKE_CURRENT_SOURCE_DIR}/../architectura-taroo")
-else()
-    set(_archsem_default "${CMAKE_CURRENT_SOURCE_DIR}/../architectura")
+include(FetchContent)
+
+set(TAROO_ARCHSEM_REPOSITORY "https://github.com/valeria-org/architectura.git")
+set(TAROO_ARCHSEM_TAG "8ca5359a5c86cfc032ea8270343dc3338d9e8376")
+set(ARCHSEM_DIR "" CACHE PATH "Local Architectura checkout; empty fetches the pinned commit")
+
+if(ARCHSEM_DIR)
+    set(FETCHCONTENT_SOURCE_DIR_ARCHITECTURA "${ARCHSEM_DIR}")
 endif()
-set(ARCHSEM_DIR "${_archsem_default}" CACHE PATH "Path to the Architectura (archsem) workspace")
-if(NOT EXISTS "${ARCHSEM_DIR}/archsem-capi/include/archsem.hpp")
-    message(FATAL_ERROR "ARCHSEM_DIR=${ARCHSEM_DIR} does not contain archsem-capi")
+FetchContent_Declare(architectura
+    GIT_REPOSITORY "${TAROO_ARCHSEM_REPOSITORY}"
+    GIT_TAG "${TAROO_ARCHSEM_TAG}")
+# Architectura is a Cargo workspace without a CMakeLists.txt, so this only
+# populates the sources.
+FetchContent_MakeAvailable(architectura)
+set(_archsem_dir "${architectura_SOURCE_DIR}")
+
+if(NOT EXISTS "${_archsem_dir}/archsem-capi/include/archsem.hpp")
+    message(FATAL_ERROR "${_archsem_dir} does not contain archsem-capi")
 endif()
 
-file(STRINGS "${ARCHSEM_DIR}/archsem-capi/include/archsem.h" _archsem_minor
-     REGEX "#define ARCHSEM_ABI_MINOR_VERSION")
-if(NOT _archsem_minor)
-    message(FATAL_ERROR "ARCHSEM_DIR=${ARCHSEM_DIR}: archsem C ABI minor version 1 is required "
-                        "(Architectura's taroo-ffi branch)")
+set(_archsem_header "${_archsem_dir}/archsem-capi/include/archsem.h")
+foreach(_part VERSION MINOR_VERSION)
+    file(STRINGS "${_archsem_header}" _line REGEX "^#define ARCHSEM_ABI_${_part} +[0-9]+")
+    string(REGEX MATCH "[0-9]+" _archsem_${_part} "${_line}")
+endforeach()
+if(NOT _archsem_VERSION STREQUAL "4" OR NOT _archsem_MINOR_VERSION OR _archsem_MINOR_VERSION LESS 9)
+    message(FATAL_ERROR "${_archsem_dir}: taroo requires archsem C ABI 4.9 or a later 4.x minor, "
+                        "found ${_archsem_VERSION}.${_archsem_MINOR_VERSION}")
 endif()
+message(STATUS "Architectura: ${_archsem_dir} (C ABI ${_archsem_VERSION}.${_archsem_MINOR_VERSION})")
 
 taroo_cargo_staticlib(archsem
-    MANIFEST "${ARCHSEM_DIR}/Cargo.toml"
+    MANIFEST "${_archsem_dir}/Cargo.toml"
     PACKAGE archsem-capi
     LIB archsem
-    INCLUDE "${ARCHSEM_DIR}/archsem-capi/include")
+    INCLUDE "${_archsem_dir}/archsem-capi/include")
 add_library(archsem::archsem ALIAS archsem)

@@ -2597,15 +2597,12 @@ TEST(Devirt, RecoversAHandlerRegion) {
     EXPECT_GT(region->size(), 8u);
     EXPECT_EQ(region->entry, entry);
 
-    // It ends at the computed jump, and at nothing else that matters: the
-    // untaken arm of the opaque predicate runs into bytes that do not lift,
-    // which is a recorded reason, not a failure.
+    // It ends at the computed jump and at the untaken arm of the opaque
+    // predicate, which starts with PUSH ES: #UD in long mode, so a trap.
     ASSERT_EQ(region->dispatches().size(), 1u);
-    for (const auto &[address, exit] : region->exits)
-        EXPECT_TRUE(exit == devirt::RegionExit::Dispatch || exit == devirt::RegionExit::Undecoded)
-            << std::format("{:#x}: {}", address, devirt::to_string(exit));
-    // The junk is reached, so the walk really does follow both arms.
-    EXPECT_GT(region->exits.size(), 1u);
+    ASSERT_EQ(region->exits.size(), 2u);
+    ASSERT_TRUE(region->exits.contains(entry + 0x1c));
+    EXPECT_EQ(region->exits.at(entry + 0x1c), devirt::RegionExit::Trap);
 
     // Read as an ordinary function instead, a `call` returns and the region
     // stops at the `ret` rather than running on.

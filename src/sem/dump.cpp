@@ -50,6 +50,7 @@ void append_node(std::string &out, const FragmentRef &fragment, const Node &node
     }
     case NodeKind::ReadReg:
     case NodeKind::WriteReg:
+    case NodeKind::WriteRegCond:
         out += ' ';
         append_register(out, node.reg());
         break;

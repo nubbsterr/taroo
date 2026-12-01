@@ -357,10 +357,11 @@ std::optional<Handle> written(const sem::FragmentRef &fragment, std::uint32_t re
     const arch::RegisterFile &file = arch::RegisterFile::get(Arch::X86_64);
     std::optional<Handle> out;
     for (sem::Node node : fragment.nodes()) {
-        if (node.kind() != sem::NodeKind::WriteReg) continue;
+        if (node.kind() != sem::NodeKind::WriteReg && node.kind() != sem::NodeKind::WriteRegCond) continue;
         auto slice = sem::resolve(file, node.reg());
         if (!slice || slice->reg != reg) continue;
-        out = slice->offset == 0 && slice->bits == 64 ? evaluate(fragment, node.input(0), rax) : Handle::Unknown;
+        out = node.kind() == sem::NodeKind::WriteReg && slice->offset == 0 && slice->bits == 64
+            ? evaluate(fragment, node.input(0), rax) : Handle::Unknown;
     }
     return out;
 }

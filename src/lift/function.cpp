@@ -37,6 +37,7 @@ std::set<std::uint32_t> touched_registers(const arch::RegisterFile &file,
                 switch (node.kind()) {
                 case sem::NodeKind::ReadReg:
                 case sem::NodeKind::WriteReg:
+                case sem::NodeKind::WriteRegCond:
                     if (auto slice = sem::resolve(file, node.reg())) touched.insert(slice->reg);
                     break;
                 case sem::NodeKind::IndexedRegisterRead:
