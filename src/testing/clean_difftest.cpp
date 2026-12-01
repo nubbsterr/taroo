@@ -328,6 +328,8 @@ Result<CleanDiffReport> run_clean_difftest(const discover::Program &program, con
     static bool initialized = [] {
         llvm::InitializeNativeTarget();
         llvm::InitializeNativeTargetAsmPrinter();
+        // Clean Win64 output calls foreign code through module inline asm.
+        llvm::InitializeNativeTargetAsmParser();
         return true;
     }();
     (void)initialized;

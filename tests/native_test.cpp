@@ -71,6 +71,7 @@ public:
         static bool initialized = [] {
             llvm::InitializeNativeTarget();
             llvm::InitializeNativeTargetAsmPrinter();
+            llvm::InitializeNativeTargetAsmParser();
             return true;
         }();
         (void)initialized;
@@ -339,6 +340,7 @@ public:
         static bool initialized = [] {
             llvm::InitializeNativeTarget();
             llvm::InitializeNativeTargetAsmPrinter();
+            llvm::InitializeNativeTargetAsmParser();
             return true;
         }();
         (void)initialized;

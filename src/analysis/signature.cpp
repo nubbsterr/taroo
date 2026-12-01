@@ -231,6 +231,8 @@ struct LocalFacts {
     // Per return register (integer, FP): written at a return point, the
     // widest value written, and callees whose result may be returned.
     std::map<std::uint32_t, bool> writes_return;
+    // Set by the function itself (not just clobbered by a callee) at a return point.
+    std::map<std::uint32_t, bool> sets_return;
     std::map<std::uint32_t, std::uint16_t> return_bits;
     std::map<std::uint32_t, std::set<std::string>> returns_from;
     // Return registers some return point hands back holding their entry value.
@@ -1144,6 +1146,7 @@ private:
                 if (!inserted && it->second != prior) it->second = {RegState::Dirty, {}};
             }
             if (state.kind == RegState::Dirty || state.kind == RegState::Set) facts_.writes_return[ret] = true;
+            if (state.kind == RegState::Set) facts_.sets_return[ret] = true;
             if (state.may_hold_entry()) facts_.returns_entry.insert(ret);
             facts_.maybe_returns_from[ret].merge(state.may_results());
         }
@@ -1224,10 +1227,27 @@ private:
                         if (reg && cur[*reg].kind == RegState::Set && cur[*reg].copy_of)
                             copy_loads_[load] = *cur[*reg].copy_of;
                     } else if (const auto *set = llvm::dyn_cast<llvm::MemSetInst>(&inst)) {
-                        // Merged register writes (`xor r13d, r13d; xor r14d, r14d`).
-                        if (const auto *length = llvm::dyn_cast<llvm::ConstantInt>(set->getLength()))
-                            for (std::uint32_t reg : fields_covered(set->getDest(), length->getZExtValue(), false))
-                                cur[reg] = RegState::of(RegState::Dirty);
+                        // Merged register writes (`xor r13d, r13d; xor r14d, r14d`): a
+                        // register the fill covers whole holds the fill value (an
+                        // argument set before a call), any other is clobbered.
+                        if (const auto *length = llvm::dyn_cast<llvm::ConstantInt>(set->getLength())) {
+                            std::int64_t offset = 0;
+                            llvm::GetPointerBaseWithConstantOffset(set->getDest(), offset, data_layout_);
+                            const std::uint64_t end = static_cast<std::uint64_t>(offset) + length->getZExtValue();
+                            const auto *fill = llvm::dyn_cast<llvm::ConstantInt>(set->getValue());
+                            for (std::uint32_t reg : fields_covered(set->getDest(), length->getZExtValue(), false)) {
+                                const std::uint64_t bytes = data_layout_.getTypeStoreSize(layout_.field_type(reg));
+                                if (fill == nullptr || !fill->isZero() || layout_.offset_of(reg) + bytes > end ||
+                                    vectors_.contains(reg)) {
+                                    cur[reg] = RegState::of(RegState::Dirty);
+                                    continue;
+                                }
+                                RegState zero = RegState::of(RegState::Set);
+                                zero.bits = 64;
+                                zero.constant = 0;
+                                cur[reg] = zero;
+                            }
+                        }
                     } else if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(&inst)) {
                         // A store wider than its field writes the following ones too.
                         for (std::uint32_t reg :
@@ -1518,7 +1538,11 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
         auto callee = by_name.find(name);
         if (callee == by_name.end()) return true; // an import: assumed to
         const LocalFacts &facts = local.at(callee->second);
-        return written(facts, ret) || written(facts, fret) || !facts.returns_from.empty();
+        // A tail call that never returns (__report_gsfailure) passes on no result.
+        return written(facts, ret) || written(facts, fret) ||
+               std::ranges::any_of(facts.returns_from, [&](const auto &from) {
+                   return !std::ranges::all_of(from.second, never_returns);
+               });
     };
     // Written at a return point: directly, or before a call that keeps it
     // and returns nothing itself (__security_check_cookie).
@@ -1540,7 +1564,9 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
             continue;
         if (writes(facts, ret))
             returns[entry] = ret;
-        else if (writes(facts, fret))
+        // The FP register only clobbered (a callee's leftover) while the
+        // integer one holds a call's result: that result decides, below.
+        else if (writes(facts, fret) && (facts.sets_return.contains(fret) || !facts.returns_from.contains(ret)))
             returns[entry] = fret;
     }
     // Callers that read a callee's result: it returns one (in the integer
@@ -1575,11 +1601,40 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
             bool result_pointer = false;
         };
         std::map<std::string, Evidence> evidence;
+        // A frameless tail call (`jmp [__imp_X]`) passes on what its own
+        // callers set up, stack arguments included: their call sites are the
+        // import's.
+        std::map<std::uint64_t, std::string> name_at;
+        for (const auto &[name, at] : by_name) name_at.emplace(at, name);
+        std::map<std::string, std::vector<const LocalFacts::Call *>> calls_to;
+        for (const auto &[entry, facts] : local)
+            for (const LocalFacts::Call &call : facts.calls) calls_to[call.callee].push_back(&call);
+        auto add_site = [&](Evidence &e, const std::map<std::uint32_t, RegState> &given,
+                            const std::map<std::int64_t, std::uint16_t> &stack_args) {
+            ++e.sites;
+            for (const auto &[reg, state] : given) {
+                if (reg == ret) continue;
+                auto [it, inserted] = e.regs.try_emplace(reg, state);
+                if (!inserted) it->second = it->second.meet(state);
+                ++e.reg_sites[reg];
+            }
+            // Offsets from the SP at the call (after it pushed the return
+            // address) are the callee's entry offsets; below the first
+            // stack parameter: return address and home space.
+            std::int64_t next = first_stack;
+            for (const auto &[offset, bits] : stack_args) {
+                if (offset < first_stack) continue;
+                if (offset != next) break; // contiguous from the first slot
+                std::uint16_t &b = e.stack[offset];
+                b = std::max(b, bits);
+                ++e.stack_sites[offset];
+                next += 8;
+            }
+        };
         for (const auto &[entry, facts] : local) {
             for (const LocalFacts::Call &call : facts.calls) {
                 if (!call.callee.starts_with("import.")) continue;
                 Evidence &e = evidence[call.callee];
-                ++e.sites;
                 std::map<std::uint32_t, RegState> given = call.set;
                 if (call.tail)
                     for (std::uint32_t reg : call.clean)
@@ -1589,24 +1644,21 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
                             passed.fp = std::ranges::contains(fargs, reg);
                             given.emplace(reg, passed);
                         }
-                for (const auto &[reg, state] : given) {
-                    if (reg == ret) continue;
-                    auto [it, inserted] = e.regs.try_emplace(reg, state);
-                    if (!inserted) it->second = it->second.meet(state);
-                    ++e.reg_sites[reg];
+                const std::vector<const LocalFacts::Call *> *callers = nullptr;
+                if (call.tail && call.sp == 0)
+                    if (auto name = name_at.find(entry); name != name_at.end())
+                        if (auto it = calls_to.find(name->second); it != calls_to.end()) callers = &it->second;
+                if (callers == nullptr) {
+                    add_site(e, given, call.stack_args);
+                    continue;
                 }
-                // Offsets from the SP at the call (after it pushed the return
-                // address) are the callee's entry offsets; below the first
-                // stack parameter: return address and home space.
-                const std::int64_t first = cc == CallingConv::Win64 ? 0x28 : cc == CallingConv::SysV64 ? 8 : 0;
-                std::int64_t next = first;
-                for (const auto &[offset, bits] : call.stack_args) {
-                    if (offset < first) continue;
-                    if (offset != next) break; // contiguous from the first slot
-                    std::uint16_t &b = e.stack[offset];
-                    b = std::max(b, bits);
-                    ++e.stack_sites[offset];
-                    next += 8;
+                for (const LocalFacts::Call *site : *callers) {
+                    std::map<std::uint32_t, RegState> passed = given;
+                    for (const auto &[reg, state] : site->set)
+                        if (call.clean.contains(reg)) passed.insert_or_assign(reg, state);
+                    std::map<std::int64_t, std::uint16_t> stack = call.stack_args;
+                    stack.insert(site->stack_args.begin(), site->stack_args.end());
+                    add_site(e, passed, stack);
                 }
             }
             for (const std::string &name : facts.result_used)
@@ -1700,13 +1752,24 @@ std::map<std::uint64_t, Signature> recover_signatures(const discover::Program &p
             for (const LocalFacts::Call &call : facts.calls) {
                 // An argument register passed on unchanged to an import that
                 // takes it (from its other call sites or its later slots).
-                if (auto import = import_sigs.find(call.callee); import != import_sigs.end())
-                    for (const Param &p : import->second.params)
-                        if (!p.stack_offset && call.clean.contains(p.reg) && params[entry].insert(p.reg).second) {
+                if (auto import = import_sigs.find(call.callee); import != import_sigs.end()) {
+                    for (const Param &p : import->second.params) {
+                        if (p.stack_offset) {
+                            // A stack argument in the caller's own incoming
+                            // area (`jmp [__imp_X]`): the caller's parameter too.
+                            if (!call.sp || call.stack_args.contains(*p.stack_offset)) continue;
+                            const std::int64_t mine = *call.sp + *p.stack_offset;
+                            if (mine >= first_stack && stack_params[entry].try_emplace(mine, p.bits).second)
+                                changed = true;
+                            continue;
+                        }
+                        if (call.clean.contains(p.reg) && params[entry].insert(p.reg).second) {
                             widths[entry][p.reg] = p.bits;
                             if (vectors.contains(p.reg)) kinds[entry][p.reg] = p.kind;
                             changed = true;
                         }
+                    }
+                }
                 auto callee = by_name.find(call.callee);
                 if (callee == by_name.end()) continue;
                 // A callee's stack parameter in the caller's own incoming

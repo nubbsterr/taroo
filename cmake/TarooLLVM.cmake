@@ -43,7 +43,7 @@ endif()
 llvm_map_components_to_libnames(TAROO_LLVM_LIBS
     core support analysis passes transformutils ipo scalaropts instcombine
     irreader bitreader bitwriter object binaryformat debuginfodwarf mc
-    x86desc x86info aarch64desc aarch64info
+    x86desc x86info x86asmparser aarch64desc aarch64info
     orcjit executionengine native)
 
 add_library(taroo_llvm INTERFACE)

@@ -576,8 +576,13 @@ private:
                             use.set(llvm::ConstantExpr::getPtrToInt(native->second, i64()));
                             continue;
                         }
+                        // `x - &global` reaches here folded to `x + -address`.
+                        const bool negated = inst.getOpcode() == llvm::Instruction::Add &&
+                                             segment_of(value) == nullptr && segment_of(0 - value) != nullptr;
+                        if (negated) value = 0 - value;
                         if (segment_of(value) == nullptr || image_.is_executable(value)) continue;
-                        use.set(image_address(value - image_global_.address));
+                        llvm::Constant *address = image_address(value - image_global_.address);
+                        use.set(negated ? llvm::ConstantExpr::getNeg(address) : address);
                     }
                 }
         }
@@ -684,6 +689,13 @@ private:
         llvm::IRBuilder<> b(llvm::BasicBlock::Create(ctx_, "entry", native));
         llvm::Value *state = b.CreateAlloca(layout_.type(), nullptr, "state");
         b.CreateMemSet(state, b.getInt8(0), layout_.size(), llvm::MaybeAlign(16));
+        // Code run natively reaches thread-local data through the host thread's
+        // segment base. A Win64 image's gs base is the TEB, whose self pointer
+        // is gs:[0x30] (LLVM's x86 address space 256 is GS).
+        if (x86_ && cc_ == CallingConv::Win64) {
+            llvm::Value *self = llvm::ConstantExpr::getIntToPtr(b.getInt64(0x30), llvm::PointerType::get(ctx_, 256));
+            b.CreateStore(b.CreateLoad(i64(), self, "teb"), layout_.pointer(b, state, *file_.find("gs_base")));
+        }
         std::uint64_t below = static_cast<std::uint64_t>(std::max<std::int64_t>(f.frame_bytes, 0)) + options_.stack_slack;
         below = (below + 15) & ~15ull;
         std::uint64_t size = below + ((above_entry(sig) + 15) & ~15ull);
@@ -762,6 +774,34 @@ private:
         return sig;
     }
 
+    // A Win64 callee takes its first four arguments positionally (rcx/xmm0,
+    // rdx/xmm1, ...) and reads only what its prototype has. Passing every
+    // position costs nothing and keeps an argument the call-site evidence
+    // missed (a register set before an earlier call, a merged store).
+    void pad_register_params(Signature &sig) const {
+        std::vector<Param> registers(int_args_.size());
+        std::vector<Param> stack;
+        std::vector<bool> taken(int_args_.size(), false);
+        for (const Param &p : sig.params) {
+            if (p.stack_offset) {
+                stack.push_back(p);
+                continue;
+            }
+            for (std::size_t i = 0; i < int_args_.size(); ++i)
+                if (p.reg == int_args_[i] || (i < fp_args_.size() && p.reg == fp_args_[i])) {
+                    registers[i] = p;
+                    taken[i] = true;
+                }
+        }
+        for (std::size_t i = 0; i < int_args_.size(); ++i)
+            if (!taken[i]) {
+                registers[i].reg = int_args_[i];
+                registers[i].bits = 64;
+            }
+        sig.params = std::move(registers);
+        sig.params.insert(sig.params.end(), stack.begin(), stack.end());
+    }
+
     void rewrite_calls() {
         const std::string call_indirect(rt::kCallIndirect);
         for (llvm::CallInst *call : calls_) {
@@ -794,6 +834,7 @@ private:
                     r.bits = 64;
                     sig.ret = r;
                 }
+                if (cc_ == CallingConv::Win64 && !sig.variadic) pad_register_params(sig);
                 llvm::FunctionType *type = native_type(sig);
                 if (sig.variadic) type = llvm::FunctionType::get(type->getReturnType(), type->params(), true);
                 llvm::FunctionCallee target = module_.getOrInsertFunction(import, type);
@@ -870,22 +911,89 @@ private:
                 other = next;
             }
         // Not a lifted function: native code (an import's callback, a
-        // pointer from outside), called with every integer argument.
+        // pointer from outside), called with every argument register.
         llvm::IRBuilder<> ob(other);
-        std::vector<llvm::Type *> native_params(int_args_.size(), i64());
-        auto *native_type = llvm::FunctionType::get(i64(), native_params, false);
-        std::vector<llvm::Value *> args;
-        for (std::size_t i = 0; i < int_args_.size(); ++i) args.push_back(icall_->getArg(static_cast<unsigned>(2 + i)));
         llvm::Value *value = nullptr;
+        llvm::Value *fvalue = ob.getInt64(0);
         if (options_.trap_foreign_calls) {
             llvm::FunctionCallee hook = module_.getOrInsertFunction(
                 "__taroo_foreign_call", llvm::FunctionType::get(i64(), {i64()}, false));
             value = ob.CreateCall(hook, {target});
+        } else if (x86_ && cc_ == CallingConv::Win64) {
+            // Without the callee's prototype, set what any Win64 callee may
+            // read: rcx/rdx/r8/r9, xmm0-3 and the stack arguments.
+            auto *regs = ob.CreateAlloca(llvm::ArrayType::get(i64(), 9), nullptr, "foreign.regs");
+            for (std::size_t i = 0; i < 8; ++i)
+                ob.CreateStore(icall_->getArg(static_cast<unsigned>(2 + i)),
+                               ob.CreateConstGEP2_64(regs->getAllocatedType(), regs, 0, i));
+            llvm::Value *stack_args = ob.CreateIntToPtr(ob.CreateAdd(sp, ob.getInt64(0x28)), ptr_type());
+            value = ob.CreateCall(foreign_call(), {ob.CreateIntToPtr(target, ptr_type()), regs, stack_args});
+            fvalue = ob.CreateLoad(i64(), ob.CreateConstGEP2_64(regs->getAllocatedType(), regs, 0, 8));
         } else {
+            std::vector<llvm::Type *> native_params(int_args_.size(), i64());
+            auto *native_type = llvm::FunctionType::get(i64(), native_params, false);
+            std::vector<llvm::Value *> args;
+            for (std::size_t i = 0; i < int_args_.size(); ++i) args.push_back(icall_->getArg(static_cast<unsigned>(2 + i)));
             value = ob.CreateCall(native_type, ob.CreateIntToPtr(target, ptr_type()), args);
         }
         llvm::Value *out = ob.CreateInsertValue(llvm::PoisonValue::get(result), value, {0});
-        ob.CreateRet(ob.CreateInsertValue(out, ob.getInt64(0), {1}));
+        ob.CreateRet(ob.CreateInsertValue(out, fvalue, {1}));
+    }
+
+    // `i64 @taroo.call_foreign(ptr target, ptr regs, ptr stack_args)`: calls
+    // `target` with rcx, rdx, r8, r9, xmm0-3 from regs[0..7] and the first
+    // kForeignStackArgs stack arguments copied from stack_args; returns rax
+    // and stores xmm0 to regs[8]. Win64 only.
+    static constexpr unsigned kForeignStackArgs = 12;
+    llvm::FunctionCallee foreign_call() {
+        constexpr std::string_view name = "taroo.call_foreign";
+        if (!module_.getFunction(name))
+            module_.appendModuleInlineAsm(std::format(R"(.intel_syntax noprefix
+.text
+.def "{0}"; .scl 2; .type 32; .endef
+.p2align 4
+.seh_proc "{0}"
+"{0}":
+    push rbp
+    .seh_pushreg rbp
+    push rsi
+    .seh_pushreg rsi
+    push rdi
+    .seh_pushreg rdi
+    mov rbp, rsp
+    .seh_setframe rbp, 0
+    .seh_endprologue
+    mov r10, rcx
+    mov rsi, rdx
+    mov r11, r8
+    sub rsp, {1}
+    xor eax, eax
+1:
+    mov rcx, qword ptr [r11 + 8*rax]
+    mov qword ptr [rsp + 8*rax + 32], rcx
+    inc eax
+    cmp eax, {2}
+    jb 1b
+    mov rcx, qword ptr [rsi]
+    mov rdx, qword ptr [rsi + 8]
+    mov r8, qword ptr [rsi + 16]
+    mov r9, qword ptr [rsi + 24]
+    movq xmm0, qword ptr [rsi + 32]
+    movq xmm1, qword ptr [rsi + 40]
+    movq xmm2, qword ptr [rsi + 48]
+    movq xmm3, qword ptr [rsi + 56]
+    call r10
+    movq qword ptr [rsi + 64], xmm0
+    mov rsp, rbp
+    pop rdi
+    pop rsi
+    pop rbp
+    ret
+.seh_endproc
+.att_syntax)",
+                                                      name, (32 + 8 * kForeignStackArgs + 15) & ~15u,
+                                                      kForeignStackArgs));
+        return module_.getOrInsertFunction(name, llvm::FunctionType::get(i64(), {ptr_type(), ptr_type(), ptr_type()}, false));
     }
 
     // A guest register's value in the State right before `call`.
