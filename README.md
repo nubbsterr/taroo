@@ -3,6 +3,7 @@
 > **Status: proof of concept.** taroo is a research project that explored driving LLVM from
 > [Architectura](https://github.com/valeria-org/architectura)'s instruction semantics. It is not a
 > maintained or production-ready tool; expect rough edges, missing features and breaking changes.
+> There are many exportable metadata which was meant to be consumed by other tools, which may make parts of code look ugly or illegible.
 
 Binary analysis framework in C++23: lifts x86-64 and AArch64 machine code to LLVM 21 IR and recovers
 clean, native-shaped functions from it, including obfuscated and virtualized code.
