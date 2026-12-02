@@ -523,11 +523,12 @@ TEST(DevirtJoinFinite, ObservedRawPointerHasCertifiedDomainBeforeNormalization) 
     auto raw_values = arena.finite(raw, 16);
     auto normalized_values = arena.finite(normalized, 16);
     ASSERT_TRUE(raw_values);
+    ASSERT_TRUE(normalized_values);
     EXPECT_EQ(*raw_values, (std::vector<std::uint64_t>{0x7ffdffe0, 0x7ffdffe8, 0x7ffdfff0}));
-    // This documents the observed analysis gap: simplification changes the
-    // 3*q affine term into (high & ~1) + (high >> 1). Actual recovery queries
-    // the normalized root; proving this gap requires querying the raw root too.
-    EXPECT_FALSE(normalized_values);
+    // Earlier bitwright releases rewrote the 3*q affine term into
+    // (high & ~1) + (high >> 1), hiding the quotient certificate after
+    // normalization; v0.32.36+ preserves the certified domain on both forms.
+    EXPECT_EQ(*normalized_values, *raw_values);
 #endif
 }
 
@@ -545,9 +546,10 @@ TEST(DevirtJoinFinite, WidenPreservesRawCertifiedWordDomainAndReportsExistingAna
         ++observations;
         EXPECT_TRUE(event.left_raw_finite_evaluated);
         EXPECT_FALSE(event.right_raw_finite_evaluated);
-        EXPECT_FALSE(event.left_normalized_values);
+        ASSERT_TRUE(event.left_normalized_values);
         ASSERT_TRUE(event.left_raw_values);
         ASSERT_TRUE(event.left_values);
+        EXPECT_EQ(*event.left_normalized_values, (std::vector<std::uint64_t>{0x7ffdffe0, 0x7ffdffe8, 0x7ffdfff0}));
         EXPECT_EQ(*event.left_raw_values, (std::vector<std::uint64_t>{0x7ffdffe0, 0x7ffdffe8, 0x7ffdfff0}));
         EXPECT_EQ(event.left_values, event.left_raw_values);
         EXPECT_EQ(event.result_values, *event.left_raw_values);

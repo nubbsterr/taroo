@@ -1,11 +1,13 @@
 #include "taroo/analysis/mba.hpp"
 
+#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/ValueHandle.h>
 #include <llvm/Transforms/Utils/Local.h>
 
 #if TAROO_HAS_BITWRIGHT
@@ -331,21 +333,26 @@ Result<std::size_t> simplify_mba(llvm::Function &function, const MbaOptions &opt
         bw::Context cx(1u << 20);
         Lowering lowering(cx, options.max_bits);
 
-        // Candidate roots: integer instructions we can lower to a real
-        // operator (not a bare leaf), widest first so a rewrite subsumes the
-        // MBA instructions feeding it.
-        std::vector<std::pair<llvm::Instruction *, bw::Expr>> roots;
-        for (llvm::Instruction &inst : llvm::instructions(function)) {
-            auto *type = llvm::dyn_cast<llvm::IntegerType>(inst.getType());
-            if (type == nullptr || type->getBitWidth() < 2 || type->getBitWidth() > options.max_bits) continue;
-            if (!llvm::isa<llvm::BinaryOperator>(inst) && !llvm::isa<llvm::SelectInst>(inst) &&
-                !llvm::isa<llvm::IntrinsicInst>(inst)) continue;
-            bw::Expr e = lowering.lower(&inst);
-            if (e && e.kind() != bw::Kind::Symbol) roots.emplace_back(&inst, e);
+        // Candidate roots in RPO, then visited in reverse so consumer/sink
+        // expressions are simplified first and subsume the instructions feeding
+        // them without re-simplifying every intermediate round prefix.
+        std::vector<std::pair<llvm::WeakTrackingVH, bw::Expr>> roots;
+        llvm::ReversePostOrderTraversal<llvm::Function *> rpo(&function);
+        for (llvm::BasicBlock *block : rpo) {
+            for (llvm::Instruction &inst : *block) {
+                auto *type = llvm::dyn_cast<llvm::IntegerType>(inst.getType());
+                if (type == nullptr || type->getBitWidth() < 2 || type->getBitWidth() > options.max_bits) continue;
+                if (!llvm::isa<llvm::BinaryOperator>(inst) && !llvm::isa<llvm::SelectInst>(inst) &&
+                    !llvm::isa<llvm::IntrinsicInst>(inst)) continue;
+                bw::Expr e = lowering.lower(&inst);
+                if (e && e.kind() != bw::Kind::Symbol) roots.emplace_back(&inst, e);
+            }
         }
 
-        for (auto &[inst, e] : roots) {
-            if (inst->use_empty()) continue;
+        for (auto it = roots.rbegin(); it != roots.rend(); ++it) {
+            auto *inst = llvm::dyn_cast_or_null<llvm::Instruction>(static_cast<llvm::Value *>(it->first));
+            if (inst == nullptr || inst->use_empty()) continue;
+            const bw::Expr &e = it->second;
             bw::Expr simplified = engine.simplify(e);
             if (simplified.dag_size() + options.min_savings > e.dag_size()) continue;
             if (!emittable(simplified)) continue;
@@ -353,6 +360,8 @@ Result<std::size_t> simplify_mba(llvm::Function &function, const MbaOptions &opt
             llvm::Value *value = Materializer(b, lowering).emit(simplified);
             if (value == nullptr || value == inst) continue;
             inst->replaceAllUsesWith(value);
+            if (llvm::isInstructionTriviallyDead(inst))
+                llvm::RecursivelyDeleteTriviallyDeadInstructions(inst);
             ++rewritten;
         }
         if (rewritten != 0 && std::getenv("TAROO_DEBUG_MBA"))

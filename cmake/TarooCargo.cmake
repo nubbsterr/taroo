@@ -36,9 +36,12 @@ function(taroo_cargo_staticlib target)
 
     get_filename_component(manifest_dir "${ARG_MANIFEST}" DIRECTORY)
     # Cargo tracks its own inputs, so invoking it on every build is cheap.
+    # Optimize build scripts/build-dependencies (`opt-level = 1`) so Architectura's
+    # parallel `.asem` build.rs compiler runs ~4x faster on cold release builds too.
     add_custom_target(${target}_cargo
         COMMAND "${CMAKE_COMMAND}" -E env "RUSTFLAGS=${rustflags}"
                 "${TAROO_CARGO}" build ${features}
+                --config "profile.${TAROO_CARGO_PROFILE}.build-override.opt-level=1"
                 --manifest-path "${ARG_MANIFEST}"
                 --package "${ARG_PACKAGE}"
                 --profile "${TAROO_CARGO_PROFILE}"
