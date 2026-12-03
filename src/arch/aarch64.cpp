@@ -1,5 +1,5 @@
-// AArch64 register file. cids mirror archsem-arm64/src/regmap.rs; banks and
-// widths mirror archsem-arm64/src/manifest.rs.
+// AArch64 register file. cids mirror architectura/src/arm64/regmap.rs; banks and
+// widths mirror architectura/src/arm64/manifest.rs.
 
 #include "taroo/arch/register_file.hpp"
 

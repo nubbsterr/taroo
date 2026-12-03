@@ -4,8 +4,8 @@
 // EAX/AL/AH), keyed by archsem's register identity, plus the sub-register
 // aliasing and write-back rules archsem's reference machine applies.
 //
-// The tables mirror Architectura's manifests (archsem-x86/src/regmap.rs,
-// manifest.rs; archsem-arm64 likewise) and are validated against lifted code
+// The tables mirror Architectura's manifests (architectura/src/x86/regmap.rs,
+// manifest.rs; architectura/src/arm64 likewise) and are validated against lifted code
 // by sem::check_registers. Where archsem declares no alias relationship for
 // an architecturally aliased register (x87 status/control words), taroo
 // models the architectural aliasing.
